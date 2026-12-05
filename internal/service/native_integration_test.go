@@ -1,0 +1,504 @@
+package service
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type nativeBaseline struct {
+	Platform   string            `json:"platform"`
+	Work       string            `json:"work"`
+	Episode    string            `json:"episode"`
+	Model      string            `json:"model"`
+	Genres     json.RawMessage   `json:"genres"`
+	Ranking    json.RawMessage   `json:"ranking"`
+	WorkResult json.RawMessage   `json:"workResult"`
+	Source     nativeSource      `json:"source"`
+	Errors     map[string]string `json:"errors"`
+}
+
+// readNativeBaseline は最新 Spring の読み取りと identity から固定した入力を取得する。
+func readNativeBaseline(t *testing.T) nativeBaseline {
+	t.Helper()
+	data, err := os.ReadFile("testdata/native-spring-reader.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture nativeBaseline
+	if err = json.Unmarshal(data, &fixture); err != nil || !validNativeSource(&fixture.Source) {
+		t.Fatalf("invalid compatibility fixture: %v", err)
+	}
+	return fixture
+}
+
+// TestNativeSpringIdentity は長い ID、Ruby、Spring のキャッシュ材料を固定する。
+func TestNativeSpringIdentity(t *testing.T) {
+	fixture := readNativeBaseline(t)
+	ep, ok := parseEpisode(fixture.Platform + "/" + fixture.Work + "/" + fixture.Episode)
+	if !ok {
+		t.Fatal("opaque Kakuyomu episode ID rejected")
+	}
+	if !springSourceIdentity(ep, fixture.Source) {
+		t.Fatal("Spring produced different source and segment IDs")
+	}
+	if storyLength(" \ufeff\t") != 0 || storyLength(" 猫 ") != 3 {
+		t.Fatal("Spring space semantics changed")
+	}
+	n := nativeNovel{model: fixture.Model, fingerprint: hash("novel-plan-v1|0|2|LEGACY|CURRENT|8192|fixture-model|legacy|none|8192|standard")}
+	cache, shared := n.translationKeys(ep, fixture.Source, "ko", "empty-v1", 73)
+	legacy := fixture.Platform + ":" + fixture.Work + ":" + fixture.Episode + "|" + fixture.Source.Revision +
+		"|ja-boundaries-v1|ko|novel-ko-v1|segment-items-v2-compact|empty-v1|fixture-model|73|" + n.fingerprint
+	if cache != hash(legacy) || shared != hash("shared-translation-v1|"+strings.Replace(legacy, "|73|", "|", 1)) {
+		t.Fatal("Spring translation cache key changed")
+	}
+	items := nativeParts(ep, fixture.Source, fixtureVoice)
+	prior := "kakuyomu:900719925474099300100:900719925474099300101|shared-audio|ja|0|" +
+		hash("猫が鳴いた。") + "|qwen-prepared-01-v1|qwen3-tts-0.6b-base-int4|opus-24k-v1"
+	if len(items) != 2 || items[0].Identity != hash(prior) {
+		t.Fatal("old R2 identity changed")
+	}
+	snapshot := nativeSnapshot(ep, fixture.Source, nil, "empty-v1", "ko")
+	if snapshot["state"] != "SOURCE_READY" || snapshot["totalSegments"] != 2 {
+		t.Fatalf("reader source-only snapshot: %v", snapshot)
+	}
+}
+
+type nativeResponse struct {
+	status int
+	code   string
+	body   json.RawMessage
+}
+
+const nativeFuenteToken = "synthetic-source-private-token"
+const nativeModeloToken = "synthetic-model-private-token"
+const nativeSpeechToken = "synthetic-tts-private-token"
+
+// TestNativeNovelWithoutCore はビルド済み Go と実 MySQL、擬似依存を Core なしで起動する。
+func TestNativeNovelWithoutCore(t *testing.T) {
+	binary, dsn := os.Getenv("NOVEL_NATIVE_TEST_BIN"), os.Getenv("NOVEL_NATIVE_TEST_DSN")
+	if binary == "" || dsn == "" {
+		t.Skip("standalone native integration resources are not bound")
+	}
+	fixture := readNativeBaseline(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	conn, err := sql.Open("mysql", dsn)
+	if err != nil {
+		t.Fatal("isolated MySQL unavailable")
+	}
+	defer conn.Close()
+	var schema string
+	if err = conn.QueryRowContext(ctx, "SELECT DATABASE()").Scan(&schema); err != nil || schema != "novel_go_native_test" {
+		t.Fatal("invalid isolated schema")
+	}
+	migrateNativeFixture(t, ctx, conn)
+	opus, err := os.ReadFile(os.Getenv("NOVEL_NATIVE_TEST_OPUS"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if length, valid := strictOpusDuration(opus); !valid || length < 0.25 {
+		t.Fatal("known Spring Opus fixture rejected")
+	}
+
+	// Source、model、TTS は別々の loopback ポートとサービス専用トークンを使う。
+	var sourceCalls, modelCalls atomic.Int32
+	var failNext atomic.Bool
+	source := nativeFixtureSource(t, fixture, &sourceCalls)
+	defer source.Close()
+	model := nativeFixtureModel(t, &modelCalls, &failNext)
+	defer model.Close()
+	tts, calls := nativeFixtureTTS(t, opus)
+	defer tts.Close()
+	store := t.TempDir()
+	origin, stop := launchNativeFixture(t, ctx, binary, dsn, store, source.URL, model.URL, tts.URL)
+	defer stop()
+	auth := syntheticJWT("ADMIN", time.Now().Add(time.Minute))
+	member := syntheticJWT("USER", time.Now().Add(time.Minute))
+	root := "/api/v1/" + fixture.Platform
+	address := root + "/" + fixture.Work + "/episodes/" + fixture.Episode
+	admin := "/api/v1/admin/novel/audio-preparation/" + fixture.Platform + "/" + fixture.Work + "/" + fixture.Episode
+	client := &http.Client{Timeout: 15 * time.Second}
+	call := func(method, path, token string, payload any) nativeResponse {
+		t.Helper()
+		return requestNative(t, ctx, client, origin, method, path, token, payload)
+	}
+	assert := func(response nativeResponse, status int, code string) {
+		t.Helper()
+		if response.status != status || response.code != code {
+			t.Fatalf("expected %d %s, got %d %s %s", status, code, response.status, response.code, response.body)
+		}
+	}
+
+	// ジャンル・作品・回、Ruby を実 HTTP と SQL の現在版から確認する。
+	assert(call("GET", address+"/reader", "", nil), 401, fixture.Errors["unauthenticated"])
+	assert(call("GET", address+"/reader", member, nil), 403, fixture.Errors["member"])
+	for _, path := range []string{root + "/genres", root + "/ranking/novels/daily/1", root + "/novels/" + fixture.Work} {
+		result := call("GET", path, auth, nil)
+		assert(result, 200, "")
+		if len(result.body) == 0 {
+			t.Fatalf("empty catalog %s", path)
+		}
+	}
+	reader := call("GET", address+"/reader", auth, nil)
+	assert(reader, 200, "")
+	if !strings.Contains(string(reader.body), "ねこ") || !strings.Contains(string(reader.body), fixture.Source.Revision) ||
+		!strings.Contains(string(reader.body), "900719925474099300102") {
+		t.Fatalf("reader source fixture: %s", reader.body)
+	}
+	term := map[string]any{"expectedVersion": "empty-v1", "terms": map[string]string{"猫": "고양이"}}
+	glossary := call("POST", address+"/glossary", auth, term)
+	assert(glossary, 200, "")
+	assert(call("POST", address+"/glossary", auth, term), 409, fixture.Errors["staleGlossary"])
+
+	// 翻訳を開始し、実 DB に確定した同じ仕事を再要求してもモデルを増やさない。
+	command := map[string]any{"revision": fixture.Source.Revision, "idempotencyKey": "ko-start"}
+	stale := map[string]any{"revision": strings.Repeat("a", 64), "idempotencyKey": "wrong-source"}
+	assert(call("POST", address+"/translations", auth, stale), 409, fixture.Errors["staleRevision"])
+	started := call("POST", address+"/translations", auth, command)
+	assert(started, 200, "")
+	koID := nativeJobSnapshot(t, started.body).ID
+	another := syntheticActorJWT("ADMIN", "42", time.Now().Add(time.Minute))
+	assert(call("GET", address+"/translations/"+koID, another, nil), 404, "JOB_NOT_FOUND")
+	pollNative(t, ctx, func() nativeResponse { return call("GET", address+"/translations/"+koID, auth, nil) }, "SUCCEEDED")
+	if modelCalls.Load() != 1 {
+		t.Fatalf("Korean model calls: %d", modelCalls.Load())
+	}
+	retried := call("POST", address+"/translations", auth, command)
+	if nativeJobSnapshot(t, retried.body).ID != koID || modelCalls.Load() != 1 {
+		t.Fatal("translation cache missed")
+	}
+	if x := call("GET", address+"/reader", auth, nil); !strings.Contains(string(x.body), "고양이가 울었다") {
+		t.Fatalf("cached translation unavailable: %s", x.body)
+	}
+	failNext.Store(true)
+	en := map[string]any{"revision": fixture.Source.Revision, "idempotencyKey": "en-start", "targetLanguage": "en"}
+	failed := call("POST", address+"/translations", auth, en)
+	assert(failed, 200, "")
+	enID := nativeJobSnapshot(t, failed.body).ID
+	pollNative(t, ctx, func() nativeResponse { return call("GET", address+"/translations/"+enID, auth, nil) }, "FAILED")
+	repair := map[string]any{"revision": fixture.Source.Revision, "idempotencyKey": "en-repair"}
+	assert(call("POST", address+"/translations/"+enID+"/repair", auth, repair), 200, "")
+	pollNative(t, ctx, func() nativeResponse { return call("GET", address+"/translations/"+enID, auth, nil) }, "SUCCEEDED")
+	if modelCalls.Load() != 3 || sourceCalls.Load() != 4 {
+		t.Fatalf("source=%d model=%d", sourceCalls.Load(), modelCalls.Load())
+	}
+
+	// 発行前に再生できず、CRC の壊れたファイルも確定できないことを確認する。
+	firstID := fixture.Source.Segments[0].ID
+	data := map[string]any{"revision": fixture.Source.Revision, "segmentId": firstID, "language": "ja", "partIndex": 0, "voice": fixtureVoice}
+	assert(call("POST", address+"/audio", auth, data), 409, fixture.Errors["unpublished"])
+	key := "/internal/v1/novel-audio/prepare/" + fixture.Platform + "/" + fixture.Work + "/" + fixture.Episode
+	prepare := map[string]any{"revision": fixture.Source.Revision, "voice": fixtureVoice, "lookAhead": 1, "bufferMs": 450}
+	assert(call("PUT", admin, auth, map[string]any{"revision": fixture.Source.Revision, "voice": fixtureVoice, "segmentId": firstID,
+		"partIndex": 0, "textSha256": hash("猫が鳴いた。"), "audioBase64": "ZGF0YQ==", "contentType": "audio/ogg"}), 422, fixture.Errors["corruptOpus"])
+	assert(call("POST", key, auth, prepare), 200, "")
+	assert(call("POST", address+"/audio", auth, data), 409, fixture.Errors["unpublished"])
+	assert(call("PUT", admin+"/publication?revision="+fixture.Source.Revision+"&voice="+fixtureVoice, auth, nil), 200, "")
+	played := call("POST", address+"/audio", auth, data)
+	assert(played, 200, "")
+	var audio struct {
+		Audio  []byte `json:"audioBase64"`
+		Format string `json:"contentType"`
+	}
+	if json.Unmarshal(played.body, &audio) != nil || audio.Format != "audio/ogg" || !bytes.Equal(audio.Audio, opus) {
+		t.Fatal("published audio differed")
+	}
+	ep, _ := parseEpisode(fixture.Platform + "/" + fixture.Work + "/" + fixture.Episode)
+	part := nativeParts(ep, fixture.Source, fixtureVoice)[0]
+	object := "novel/audio/v1/" + part.Identity + "/1.ogg"
+	content, err := os.ReadFile(filepath.Join(store, filepath.FromSlash(object)))
+	if err != nil || !bytes.Equal(content, opus) {
+		t.Fatal("shared R2 key or bytes changed")
+	}
+	assert(call("POST", key, auth, prepare), 200, "")
+	if calls.Load() != 2 {
+		t.Fatalf("warm playback made provider calls: %d", calls.Load())
+	}
+
+	// オブジェクト消失からの再試行は新しい attempt に同一 identity を保存する。
+	if err = os.Remove(filepath.Join(store, filepath.FromSlash(object))); err != nil {
+		t.Fatal(err)
+	}
+	assert(call("POST", address+"/audio", auth, data), 409, fixture.Errors["unpublished"])
+	assert(call("POST", key, auth, prepare), 200, "")
+	assert(call("POST", address+"/audio", auth, data), 200, "")
+	recovered := "novel/audio/v1/" + part.Identity + "/2.ogg"
+	if _, err = os.Stat(filepath.Join(store, filepath.FromSlash(recovered))); err != nil || calls.Load() != 2 {
+		t.Fatalf("object recovery providerCalls=%d err=%v", calls.Load(), err)
+	}
+	// 新しい Go プロセスでも DB とオブジェクトから再生を回復する。
+	stop()
+	origin, restart := launchNativeFixture(t, ctx, binary, dsn, store, source.URL, model.URL, tts.URL)
+	defer restart()
+	assert(call("POST", address+"/audio", auth, data), 200, "")
+	assert(call("GET", address+"/translations/"+koID, auth, nil), 200, "")
+	if sourceCalls.Load() != 4 || modelCalls.Load() != 3 || calls.Load() != 2 {
+		t.Fatal("restart missed persistent caches")
+	}
+	t.Logf("source_mock_calls=%d translation_mock_calls=%d tts_mock_provider_calls=%d warm_additional_calls=0", sourceCalls.Load(), modelCalls.Load(), calls.Load())
+}
+
+// migrateNativeFixture は本番設定に触れず、Job が所有する空の schema にだけ DDL を実行する。
+func migrateNativeFixture(t *testing.T, ctx context.Context, db *sql.DB) {
+	t.Helper()
+	for _, name := range []string{os.Getenv("NOVEL_NATIVE_TEST_DDL"), filepath.Join(filepath.Dir(os.Getenv("NOVEL_NATIVE_TEST_DDL")), "002_novel_owned_features.sql")} {
+		data, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, statement := range strings.Split(string(data), ";") {
+			if strings.TrimSpace(statement) == "" {
+				continue
+			}
+			if _, err = db.ExecContext(ctx, statement); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
+// requestNative は HTTP 本体を限定して、公開 body と管理者向けエラーを区別する。
+func requestNative(t *testing.T, ctx context.Context, client *http.Client, origin, method, path, token string, input any) nativeResponse {
+	t.Helper()
+	var raw []byte
+	if input != nil {
+		raw, _ = json.Marshal(input)
+	}
+	request, err := http.NewRequestWithContext(ctx, method, origin+path, bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if token != "" {
+		request.Header.Set("Authorization", token)
+	}
+	if input != nil {
+		request.Header.Set("Content-Type", "application/json")
+	}
+	res, err := client.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	raw, err = readBounded(res.Body, 8<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var envelope struct {
+		Body json.RawMessage `json:"body"`
+		Code string          `json:"code"`
+	}
+	if json.Unmarshal(raw, &envelope) != nil {
+		t.Fatalf("invalid response: %d %s", res.StatusCode, raw)
+	}
+	if envelope.Body != nil {
+		var problem struct {
+			Code string `json:"code"`
+		}
+		if res.StatusCode >= 400 {
+			_ = json.Unmarshal(envelope.Body, &problem)
+		}
+		return nativeResponse{res.StatusCode, problem.Code, envelope.Body}
+	}
+	return nativeResponse{res.StatusCode, envelope.Code, raw}
+}
+
+type fixtureJobSnapshot struct {
+	ID    string `json:"jobId"`
+	State string `json:"state"`
+}
+
+// nativeJobSnapshot は通常ルートが返したジョブ ID と状態を取得する。
+func nativeJobSnapshot(t *testing.T, data []byte) fixtureJobSnapshot {
+	t.Helper()
+	var job fixtureJobSnapshot
+	if json.Unmarshal(data, &job) != nil || job.ID == "" {
+		t.Fatalf("invalid job: %s", data)
+	}
+	return job
+}
+
+// pollNative は永続状態が有限時間で期待した終端へ遷移することを確認する。
+func pollNative(t *testing.T, ctx context.Context, request func() nativeResponse, state string) {
+	t.Helper()
+	for {
+		response := request()
+		job := nativeJobSnapshot(t, response.body)
+		if response.status == 200 && job.State == state {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("translation did not reach %s: %s", state, response.body)
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+}
+
+// launchNativeFixture は Spring の接続先を空にしてビルド済みサービスを動かす。
+func launchNativeFixture(t *testing.T, ctx context.Context, binary, dsn, store, source, model, tts string, extra ...string) (string, func()) {
+	t.Helper()
+	address := os.Getenv("NOVEL_NATIVE_TEST_ADDRESS")
+	origin := "http://" + address
+	var logs bytes.Buffer
+	cmd := exec.CommandContext(ctx, binary)
+	cmd.Stdout = &logs
+	cmd.Stderr = &logs
+	cmd.Env = append(os.Environ(),
+		"GIN_MODE=release", "NOVEL_HTTP_ADDR="+address, "NOVEL_COMPAT_BE_URL=", "NOVEL_COMPAT_INTERNAL_URL=",
+		"NOVEL_NATIVE_ENABLED=true", "NOVEL_DATABASE_DSN="+dsn,
+		"NOVEL_INTERNAL_JWT_SECRET_BASE64="+base64.StdEncoding.EncodeToString(syntheticSecret),
+		"NOVEL_NATIVE_SOURCE_URL="+source, "NOVEL_NATIVE_SOURCE_TOKEN="+nativeFuenteToken,
+		"NOVEL_NATIVE_TRANSLATION_URL="+model, "NOVEL_NATIVE_TRANSLATION_TOKEN="+nativeModeloToken,
+		"NOVEL_NATIVE_TRANSLATION_MODEL=fixture-model", "NOVEL_NATIVE_TRANSLATION_FINGERPRINT="+hash("novel-plan-v1|0|2|LEGACY|CURRENT|8192|fixture-model|legacy|none|8192|standard"),
+		"NOVEL_NATIVE_OBJECT_DIR="+store, "NOVEL_SHARED_TTS_URL="+tts, "NOVEL_SHARED_TTS_TOKEN="+nativeSpeechToken,
+		"NOVEL_FFMPEG_PATH="+binary)
+	cmd.Env = append(cmd.Env, extra...)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	var once sync.Once
+	stop := func() { once.Do(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }) }
+	healthy := false
+	defer func() {
+		if !healthy {
+			stop()
+			t.Log(logs.String())
+		}
+	}()
+	client := http.Client{Timeout: time.Second}
+	for attempt := 0; attempt < 90; attempt++ {
+		r, err := client.Get(origin + "/healthz")
+		if err == nil {
+			r.Body.Close()
+			if r.StatusCode == 204 {
+				healthy = true
+				rss, err := exec.Command("ps", "-p", strconv.Itoa(cmd.Process.Pid), "-o", "rss=").Output()
+				if err == nil {
+					t.Logf("native_startup_rss_kib=%s", strings.TrimSpace(string(rss)))
+				}
+				return origin, stop
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatal("standalone native process did not start")
+	return "", func() {}
+}
+
+// nativeFixtureSource は Spring 互換の原文・目録を専用トークンで提供する。
+func nativeFixtureSource(t *testing.T, f nativeBaseline, calls *atomic.Int32) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+nativeFuenteToken || r.Header.Get("Cookie") != "" {
+			http.Error(w, "wrong source authority", 401)
+			return
+		}
+		calls.Add(1)
+		switch r.URL.Path {
+		case "/v1/novel-source/" + f.Platform + "/genres":
+			_, _ = w.Write(f.Genres)
+		case "/v1/novel-source/" + f.Platform + "/ranking/novels/daily/1":
+			_, _ = w.Write(f.Ranking)
+		case "/v1/novel-source/" + f.Platform + "/novels/" + f.Work:
+			_, _ = w.Write(f.WorkResult)
+		case "/v1/novel-source/" + f.Platform + "/" + f.Work + "/episodes/" + f.Episode:
+			raw := f.Source
+			raw.Revision = ""
+			raw.Segments = nil
+			for _, segment := range f.Source.Segments {
+				raw.Paragraphs = append(raw.Paragraphs, nativeParagraph{segment.Plain, segment.Ruby})
+			}
+			_ = json.NewEncoder(w).Encode(raw)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+}
+
+// nativeFixtureModel は故障と正しい ID 付き翻訳を交互に供給する。
+func nativeFixtureModel(t *testing.T, calls *atomic.Int32, fail *atomic.Bool) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var in nativeTranslationInput
+		if r.URL.Path != "/v1/novel-translation" || r.Header.Get("Authorization") != "Bearer "+nativeModeloToken ||
+			json.NewDecoder(r.Body).Decode(&in) != nil || len(in.Items) != 2 {
+			http.Error(w, "invalid model input", 400)
+			return
+		}
+		calls.Add(1)
+		if fail.Swap(false) {
+			http.Error(w, "mock failure", 503)
+			return
+		}
+		translations := []string{"고양이가 울었다.", "달이 빛난다."}
+		if in.Target == "en" {
+			translations = []string{"The cat meowed.", "The moon shines."}
+		}
+		out := []map[string]string{}
+		for i, segment := range in.Items {
+			out = append(out, map[string]string{"id": segment.ID, "text": translations[i]})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"items": out})
+	}))
+}
+
+// nativeFixtureTTS は TTS の冪等受付、状態、音声取得を再現する。
+func nativeFixtureTTS(t *testing.T, opus []byte) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+	jobs := map[string]bool{}
+	var lock sync.Mutex
+	var calls atomic.Int32
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+nativeSpeechToken {
+			http.Error(w, "wrong TTS authority", 401)
+			return
+		}
+		if r.Method == "POST" && r.URL.Path == ttsJobsPath {
+			var payload ttsJobRequest
+			if json.NewDecoder(r.Body).Decode(&payload) != nil || payload.Speed != 1 || payload.Mode != "playback" || payload.BufferMs != 450 {
+				http.Error(w, "invalid TTS request", 400)
+				return
+			}
+			id := hash(r.Header.Get("Idempotency-Key"))[:32]
+			lock.Lock()
+			if !jobs[id] {
+				calls.Add(1)
+				jobs[id] = true
+			}
+			lock.Unlock()
+			w.WriteHeader(202)
+			_ = json.NewEncoder(w).Encode(ttsJob{ID: id, State: "queued", Format: "opus"})
+			return
+		}
+		tail := strings.TrimPrefix(r.URL.Path, ttsJobsPath+"/")
+		id, action, _ := strings.Cut(tail, "/")
+		lock.Lock()
+		exists := jobs[id]
+		lock.Unlock()
+		if !exists {
+			http.NotFound(w, r)
+			return
+		}
+		if action == "audio" {
+			w.Header().Set("Content-Type", "audio/ogg; codecs=opus")
+			_, _ = io.Copy(w, bytes.NewReader(opus))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(ttsJob{ID: id, State: "succeeded", Format: "opus"})
+	})), &calls
+}

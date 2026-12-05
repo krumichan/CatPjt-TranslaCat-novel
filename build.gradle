@@ -1,0 +1,39 @@
+plugins {
+    id 'java'
+    id 'org.springframework.boot' version '3.5.7'
+    id 'io.spring.dependency-management' version '1.1.7'
+}
+
+group = 'jp.co.translacat'
+version = '0.0.1-SNAPSHOT'
+java { toolchain { languageVersion = JavaLanguageVersion.of(21) } }
+repositories { mavenCentral() }
+
+// BE에서 이미 사용하는 고정 버전과 의존성만 재사용한다.
+dependencies {
+    implementation 'org.springframework.boot:spring-boot-starter-web'
+    implementation 'org.springframework.boot:spring-boot-starter-jdbc'
+    implementation 'org.jsoup:jsoup:1.15.3'
+    implementation 'io.jsonwebtoken:jjwt-api:0.13.0'
+    runtimeOnly 'io.jsonwebtoken:jjwt-impl:0.13.0'
+    runtimeOnly 'io.jsonwebtoken:jjwt-jackson:0.13.0'
+    runtimeOnly 'com.h2database:h2'
+    runtimeOnly 'com.mysql:mysql-connector-j'
+    testImplementation 'org.springframework.boot:spring-boot-starter-test'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+tasks.named('test') {
+    useJUnitPlatform()
+    maxHeapSize = '512m'
+    testLogging { exceptionFormat = 'full' }
+}
+
+// 같은 제품 domain과 request factory를 쓰는 무과금 계획 export. 기존 파일은 덮어쓰지 않는다.
+tasks.register('plannerBridge', JavaExec) {
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'jp.co.translacat.novel.infrastructure.ai.PlanBenchmarkBridge'
+    if (project.hasProperty('bridgeInput') && project.hasProperty('bridgeOutput')) {
+        args project.property('bridgeInput'), project.property('bridgeOutput')
+    }
+}

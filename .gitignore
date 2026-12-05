@@ -1,0 +1,5 @@
+.gradle/
+build/
+data/
+.env
+application-local.properties

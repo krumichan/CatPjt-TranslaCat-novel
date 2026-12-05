@@ -1,0 +1,12 @@
+{
+  "schemaVersion": "novel-legacy-export-v1",
+  "sourceInstanceId": "synthetic-local-rehearsal",
+  "tables": {
+    "platforms": [{"id": 1, "code": "syosyetu", "url": "https://ncode.syosetu.com"}],
+    "novels": [{"id": 10, "platformId": 1, "identifier": "n123aa", "title": {"rawJa": "猫の物語", "ja": "猫の物語", "ko": "고양이 이야기"}}],
+    "episodes": [{"id": 20, "novelId": 10, "identifier": "1", "sequence": 1}],
+    "episodeContents": [{"id": 30, "episodeId": 20, "sequence": 10001, "rawJa": "猫は眠った。", "ja": "<ruby>猫<rt>ねこ</rt></ruby>は眠った。", "ko": "고양이는 잠들었다.", "provider": "gemini", "model": "historical-record-only"}],
+    "dictionaries": [{"id": 40, "word": "猫", "reading": "ねこ", "meaning": "고양이", "ownerUserId": 2}],
+    "recentViews": [{"id": 50, "userId": 2, "platformId": 1, "novelIdentifier": "n123aa", "episodeIdentifier": "1", "displaySnapshot": "고양이 이야기"}]
+  }
+}

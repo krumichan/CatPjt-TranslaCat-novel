@@ -1,0 +1,33 @@
+{
+  "baseline": "BE d102e9ccc3026abc0c09db11b80b292f23a4d019 working-tree reader DTO and Java SHA formulas",
+  "platform": "kakuyomu",
+  "work": "900719925474099300100",
+  "episode": "900719925474099300101",
+  "model": "fixture-model",
+  "genres": [{"id":1,"identifier":"1","nameJa":"異世界","nameKo":"이세계"}],
+  "ranking": {"novels":[{"identifier":"900719925474099300100","title":"猫の道"}],"pageInfo":{"nextPage":null}},
+  "workResult": {
+    "title":{"ja":"猫の道","ko":null},"author":{"ja":"作者","ko":null},"synopsis":{"ja":"猫と月","ko":null},
+    "episodes":[{"identifier":"900719925474099300101","title":{"ja":"猫と月","ko":null},"number":1}],
+    "pageInfo":{"nextPage":null},
+    "isShortStory":false
+  },
+  "source": {
+    "revision":"d0d3432f2af160470a5f4552630ff9de753e60379212b74303f4aa20ab0b8405",
+    "segmentationVersion":"ja-boundaries-v1",
+    "title":"猫と月",
+    "displayTitle":"<ruby>猫<rt>ねこ</rt></ruby>と月",
+    "prevEpisodeId":null,
+    "nextEpisodeId":"900719925474099300102",
+    "segments":[
+      {"id":"d0d3432f2af16047-p0-s0","paragraphId":"d0d3432f2af16047-p0","order":0,"paragraphIndex":0,"startOffset":0,"endOffset":6,
+       "rawJa":"<ruby>猫<rt>ねこ</rt></ruby>が鳴いた。","plainJa":"猫が鳴いた。",
+       "rubyTokens":[{"startOffset":0,"endOffset":1,"text":"猫","reading":"ねこ"}]},
+      {"id":"d0d3432f2af16047-p1-s0","paragraphId":"d0d3432f2af16047-p1","order":1,"paragraphIndex":1,"startOffset":0,"endOffset":5,
+       "rawJa":"月が光る。","plainJa":"月が光る。","rubyTokens":[]}
+    ]
+  },
+  "errors":{"unauthenticated":"INTERNAL_AUTH_INVALID","member":"NOVEL_ADMIN_REQUIRED",
+            "staleRevision":"SOURCE_REVISION_CHANGED","unpublished":"NOVEL_QWEN_AUDIO_NOT_PREPARED",
+            "corruptOpus":"AUDIO_PREPARATION_OPUS_INVALID","staleGlossary":"GLOSSARY_VERSION_CHANGED"}
+}

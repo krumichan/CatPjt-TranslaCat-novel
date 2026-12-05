@@ -1,0 +1,371 @@
+package service
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"mime"
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gin-gonic/gin"
+)
+
+const (
+	preparedModel      = "qwen3-tts-0.6b-base-int4"
+	preparedFormat     = "audio/ogg"
+	preparationTimeout = 90 * time.Second
+)
+
+var (
+	routeID      = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+	numericID    = regexp.MustCompile(`^[1-9][0-9]{0,31}$`)
+	ncode        = regexp.MustCompile(`^n[0-9]{1,8}[a-z]{1,4}$`)
+	narouEpisode = regexp.MustCompile(`^[1-9][0-9]{0,7}$`)
+)
+
+// episode は Spring の大きな ID と短編エイリアスを文字列のまま保持する。
+type episode struct {
+	platform string
+	novel    string
+	id       string
+}
+
+// parseEpisode は照合用キーに Spring の正規化を適用する。
+func parseEpisode(path string) (episode, bool) {
+	pieces := strings.Split(path, "/")
+	if len(pieces) != 3 || !routeID.MatchString(pieces[0]) ||
+		!routeID.MatchString(pieces[1]) || !routeID.MatchString(pieces[2]) {
+		return episode{}, false
+	}
+	value := episode{strings.ToLower(pieces[0]), pieces[1], pieces[2]}
+	switch value.platform {
+	case "kakuyomu":
+		return value, numericID.MatchString(value.novel) && numericID.MatchString(value.id)
+	case "syosetu", "syosyetu":
+		value.platform = "syosyetu"
+		value.novel = strings.ToLower(value.novel)
+		if value.id == "0" {
+			value.id = "short"
+		}
+		return value, ncode.MatchString(value.novel) && (value.id == "short" || narouEpisode.MatchString(value.id))
+	default:
+		return episode{}, false
+	}
+}
+
+type part struct {
+	Segment  string `json:"segmentId"`
+	Index    int    `json:"partIndex"`
+	Text     string `json:"text"`
+	TextHash string `json:"textSha256"`
+	Identity string `json:"identity"`
+	Ready    bool   `json:"ready"`
+}
+
+type plan struct {
+	Revision  string `json:"revision"`
+	Parts     []part `json:"parts"`
+	Published bool   `json:"published"`
+}
+
+type preparationRequest struct {
+	Revision  string `json:"revision"`
+	Segment   string `json:"segmentId"`
+	Index     int    `json:"partIndex"`
+	Voice     string `json:"voice"`
+	LookAhead int    `json:"lookAhead"`
+	BufferMs  int    `json:"bufferMs"`
+	Attempt   int    `json:"retryAttempt"`
+}
+
+type partResult struct {
+	Segment     string `json:"segmentId"`
+	Index       int    `json:"partIndex"`
+	Disposition string `json:"cacheDisposition"`
+}
+
+type preparationResult struct {
+	Revision  string       `json:"revision"`
+	Published bool         `json:"published"`
+	Parts     []partResult `json:"parts"`
+}
+
+type audioStore interface {
+	plan(context.Context, http.Header, episode, string) (plan, error)
+	upload(context.Context, http.Header, episode, string, string, part, []byte) error
+}
+
+type synthesizer interface {
+	opus(context.Context, synthesisRequest) ([]byte, error)
+}
+
+type flight struct {
+	done        chan struct{}
+	disposition string
+	err         error
+	waiters     int
+	cancel      context.CancelFunc
+	idleTimer   *time.Timer
+	bufferMs    int
+	promotion   chan int
+}
+
+type failure struct {
+	status    int
+	code      string
+	retryable bool
+}
+
+// Error は依存先の本文や秘密値を含まないコードを返す。
+func (e *failure) Error() string { return e.code }
+
+type preparation struct {
+	ctx     context.Context
+	store   audioStore
+	speech  synthesizer
+	mu      sync.Mutex
+	pending map[string]*flight
+	slots   chan struct{}
+}
+
+// newPreparation は同一共有資産の処理を結合し、同時合成を上限内に抑える。
+func newPreparation(ctx context.Context, store audioStore, speech synthesizer) *preparation {
+	return &preparation{ctx: ctx, store: store, speech: speech, pending: map[string]*flight{}, slots: make(chan struct{}, 2)}
+}
+
+// serve は既存の管理者権限で許可された、限定された範囲の準備だけを行う。
+func (p *preparation) serve(c *gin.Context) {
+	w, r := c.Writer, c.Request
+	if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" && site != "none" {
+		writeProblem(w, 403, "NOVEL_PREPARATION_ORIGIN_INVALID", false)
+		return
+	}
+	ep, valid := parseEpisode(c.Param("platform") + "/" + c.Param("novel") + "/" + c.Param("episode"))
+	contentType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	var input preparationRequest
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	if !valid || contentType != "application/json" || c.ShouldBindWith(&input, strictPreparationBinding{}) != nil ||
+		!routeID.MatchString(input.Revision) ||
+		(input.Segment != "" && !routeID.MatchString(input.Segment)) ||
+		input.Index < 0 || input.Index > 4095 || (input.Segment == "" && input.Index != 0) ||
+		input.LookAhead < 0 || input.LookAhead > 2 ||
+		input.BufferMs < 0 || input.BufferMs > 3_600_000 || input.Attempt < 0 || input.Attempt > 31 ||
+		(input.Voice != "qwen-prepared-01" && input.Voice != "qwen-prepared-02") {
+		writeProblem(w, 400, "NOVEL_REQUEST_INVALID", false)
+		return
+	}
+	result, err := p.prepare(r.Context(), r.Header, ep, input)
+	if r.Context().Err() != nil {
+		return
+	}
+	var problem *failure
+	switch {
+	case errors.As(err, &problem):
+		writeProblem(w, problem.status, problem.code, problem.retryable)
+	case errors.Is(err, context.DeadlineExceeded):
+		writeProblem(w, 504, "NOVEL_SHARED_TTS_DEADLINE", true)
+	case err != nil:
+		writeProblem(w, 503, "NOVEL_AUDIO_PREPARATION_UNAVAILABLE", true)
+	default:
+		writeJSON(w, 200, result)
+	}
+}
+
+type strictPreparationBinding struct{}
+
+func (strictPreparationBinding) Name() string { return "novel-preparation-json" }
+
+// Bind はこのルートだけで余分な JSON 値やクライアント指定のテキストを拒否する。
+func (strictPreparationBinding) Bind(r *http.Request, input any) error {
+	d := json.NewDecoder(r.Body)
+	d.DisallowUnknownFields()
+	if err := d.Decode(input); err != nil {
+		return err
+	}
+	if err := d.Decode(new(any)); err != io.EOF {
+		return errors.New("request must contain one JSON value")
+	}
+	return nil
+}
+
+// prepare は現在の revision と管理者セッションを毎回確認し、要求位置から順番に準備する。
+func (p *preparation) prepare(ctx context.Context, auth http.Header, ep episode, in preparationRequest) (preparationResult, error) {
+	current, err := p.store.plan(ctx, auth, ep, in.Voice)
+	if err != nil {
+		return preparationResult{}, err
+	}
+	if current.Revision != in.Revision {
+		return preparationResult{}, &failure{409, "SOURCE_REVISION_CONFLICT", false}
+	}
+	if len(current.Parts) == 0 {
+		return preparationResult{}, &failure{404, "SEGMENT_NOT_FOUND", false}
+	}
+
+	start := 0
+	if in.Segment != "" {
+		start = partPosition(current.Parts, in.Segment, in.Index)
+		if start == -1 {
+			return preparationResult{}, &failure{404, "SEGMENT_NOT_FOUND", false}
+		}
+	}
+	end := min(len(current.Parts), start+1+in.LookAhead)
+	result := preparationResult{Revision: current.Revision, Published: current.Published, Parts: make([]partResult, 0, end-start)}
+	for _, item := range current.Parts[start:end] {
+		if !validPart(ep, in.Voice, item) {
+			return preparationResult{}, &failure{502, "NOVEL_AUDIO_PLAN_INVALID", false}
+		}
+		disposition := "ready"
+		if !item.Ready {
+			disposition, err = p.obtain(ctx, auth, ep, in, item)
+			if err != nil {
+				return preparationResult{}, err
+			}
+		}
+		result.Parts = append(result.Parts, partResult{item.Segment, item.Index, disposition})
+	}
+	return result, nil
+}
+
+// partPosition は Spring が返した順番を維持しながら位置を探す。
+func partPosition(parts []part, segment string, index int) int {
+	for i, item := range parts {
+		if item.Segment == segment && item.Index == index {
+			return i
+		}
+	}
+	return -1
+}
+
+// validPart は合成前に Spring の入力ハッシュと共有 24 kbps Opus の識別子を照合する。
+func validPart(ep episode, voice string, item part) bool {
+	if !routeID.MatchString(item.Segment) || item.Index < 0 || item.Index > 4095 || strings.TrimSpace(item.Text) == "" {
+		return false
+	}
+	textHash := hash(item.Text)
+	sourceKey := strings.Join([]string{ep.platform, ep.novel, ep.id}, ":")
+	identity := hash(strings.Join([]string{
+		sourceKey, "shared-audio", "ja", strconv.Itoa(item.Index), textHash, voice + "-v1", preparedModel, "opus-24k-v1",
+	}, "|"))
+	return item.TextHash == textHash && item.Identity == identity
+}
+
+// hash は UTF-8 文字列の共有キャッシュ照合に使う SHA-256 を返す。
+func hash(text string) string {
+	hash := sha256.Sum256([]byte(text))
+	return hex.EncodeToString(hash[:])
+}
+
+// obtain は同じ資産への合成を結合し、接続が残る間は他の呼び出しのために続行する。
+func (p *preparation) obtain(ctx context.Context, auth http.Header, ep episode, in preparationRequest, item part) (string, error) {
+	p.mu.Lock()
+	work := p.pending[item.Identity]
+	if work == nil {
+		if len(p.pending) >= 16 {
+			p.mu.Unlock()
+			return "", &failure{503, "NOVEL_AUDIO_PREPARATION_BUSY", true}
+		}
+		workCtx, cancel := context.WithTimeout(p.ctx, preparationTimeout)
+		work = &flight{done: make(chan struct{}), cancel: cancel, bufferMs: in.BufferMs, promotion: make(chan int, 1)}
+		p.pending[item.Identity] = work
+		go p.generate(workCtx, work, auth.Clone(), ep, in, item)
+	}
+	work.waiters++
+	if work.idleTimer != nil {
+		work.idleTimer.Stop()
+		work.idleTimer = nil
+	}
+	if in.BufferMs < work.bufferMs {
+		work.bufferMs = in.BufferMs
+		select {
+		case <-work.promotion:
+		default:
+		}
+		work.promotion <- in.BufferMs
+	}
+	p.mu.Unlock()
+	defer p.leave(item.Identity, work)
+
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case <-work.done:
+		return work.disposition, work.err
+	}
+}
+
+// leave はシーク直後の短い再接続期間を確保し、待ち手がいない試行だけを中断する。
+func (p *preparation) leave(identity string, work *flight) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.pending[identity] != work {
+		return
+	}
+	work.waiters--
+	if work.waiters != 0 {
+		return
+	}
+	timer := time.AfterFunc(300*time.Millisecond, func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.pending[identity] == work && work.waiters == 0 {
+			work.cancel()
+		}
+	})
+	work.idleTimer = timer
+}
+
+// generate は同じキーを獲得した後に再確認して、すでに完了した準備を再合成しない。
+func (p *preparation) generate(ctx context.Context, work *flight, auth http.Header, ep episode, in preparationRequest, item part) {
+	defer work.cancel()
+	defer func() {
+		p.mu.Lock()
+		if work.idleTimer != nil {
+			work.idleTimer.Stop()
+		}
+		delete(p.pending, item.Identity)
+		close(work.done)
+		p.mu.Unlock()
+	}()
+	select {
+	case p.slots <- struct{}{}:
+		defer func() { <-p.slots }()
+	case <-ctx.Done():
+		work.err = ctx.Err()
+		return
+	}
+
+	// 合成枠の取得前に別の処理が同じ資産を保存している場合がある。
+	current, err := p.store.plan(ctx, auth, ep, in.Voice)
+	if err != nil {
+		work.err = err
+		return
+	}
+	position := partPosition(current.Parts, item.Segment, item.Index)
+	if current.Revision != in.Revision || position == -1 || current.Parts[position].Identity != item.Identity {
+		work.err = &failure{409, "SOURCE_REVISION_CONFLICT", false}
+		return
+	}
+	if current.Parts[position].Ready {
+		work.disposition = "ready"
+		return
+	}
+
+	// Spring のアップロードで現 revision、権限、音声検証、DB/R2 永続化を確定する。
+	data, err := p.speech.opus(ctx, synthesisRequest{
+		identity: item.Identity, text: item.Text, voice: in.Voice,
+		bufferMs: in.BufferMs, attempt: in.Attempt, promote: work.promotion,
+	})
+	if err == nil {
+		err = p.store.upload(ctx, auth, ep, in.Revision, in.Voice, item, data)
+	}
+	work.err = err
+	work.disposition = "generated"
+}

@@ -1,0 +1,344 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/gin-gonic/gin"
+)
+
+type nativeRoute func(*gin.Context, episode, int64) (any, error)
+
+// registerNativeRoutes は Jetty/Core を必要としない唯一の署名境界で旧パスとアダプター用パスを登録する。
+func (n *nativeNovel) registerNativeRoutes(routes *gin.Engine) {
+	if n.deletionToken != "" {
+		routes.PUT("/internal/v1/novel/account-deletions/:actor/:operation", n.deleteAccountRoute)
+	}
+	for _, prefix := range []string{"/api/v1", "/internal/v1/novel"} {
+		public := prefix == "/api/v1"
+		group := routes.Group(prefix, n.nativeAuthority(public))
+		group.GET("/:platform/genres", n.catalogRoute(public, "genre"))
+		group.GET("/:platform/novels/:novel", n.catalogRoute(public, "work"))
+		group.GET("/:platform/ranking/novels/:period/:genre", n.catalogRoute(public, "ranking"))
+		group.GET("/:platform/search/novels", n.catalogRoute(public, "search"))
+		n.registerNovelCatalog(group, public)
+
+		reader := group.Group("/:platform/:novel/episodes/:episode")
+		reader.GET("/reader", nativeReply(public, n.readRoute))
+		reader.POST("/translations", nativeReply(public, n.startRoute))
+		reader.GET("/translations/:job", nativeReply(public, n.statusRoute))
+		reader.POST("/translations/:job/cancel", nativeReply(public, n.cancelRoute))
+		reader.POST("/translations/:job/repair", nativeReply(public, n.repairRoute))
+		reader.GET("/glossary", nativeReply(public, n.glossaryReadRoute))
+		reader.POST("/glossary", nativeReply(public, n.glossaryWriteRoute))
+		reader.POST("/audio", nativeReply(public, n.audioRoute))
+
+		admin := group.Group("/admin/novel/audio-preparation/:platform/:novel")
+		admin.GET("/:episode", nativeReply(public, n.planRoute))
+		admin.PUT("/:episode", nativeReply(public, n.uploadRoute))
+		admin.PUT("/:episode/publication", nativeReply(public, n.publishRoute))
+	}
+}
+
+// nativeAuthority は BE 専用 JWT を要求し、後続ルートで actor を再解釈させない。
+func (n *nativeNovel) nativeAuthority(public bool) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		actor, denied := n.actor(c.Request.Context(), c.GetHeader("Authorization"))
+		if denied != nil {
+			c.Abort()
+			nativeRouteResult(c, public, nil, denied)
+			return
+		}
+		c.Set(glossaryActorKey, actor)
+		c.Next()
+	}
+}
+
+// nativeReply は URI を変換し、署名から抽出した actor と ctx だけを業務処理へ渡す。
+func nativeReply(public bool, handle nativeRoute) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		platform := strings.ToLower(c.Param("platform"))
+		if platform != "syosetu" && platform != "syosyetu" && platform != "kakuyomu" {
+			nativeRouteResult(c, public, nil, &failure{422, "PLATFORM_NOT_SUPPORTED", false})
+			return
+		}
+		ep, ok := parseEpisode(c.Param("platform") + "/" + c.Param("novel") + "/" + c.Param("episode"))
+		if !ok {
+			nativeRouteResult(c, public, nil, &failure{400, "EPISODE_ID_INVALID", false})
+			return
+		}
+		result, err := handle(c, ep, c.GetInt64(glossaryActorKey))
+		nativeRouteResult(c, public, result, err)
+	}
+}
+
+// nativeRouteResult は BE が包装する生 JSON と、ローカル公開契約の形状を明示的に分ける。
+func nativeRouteResult(c *gin.Context, public bool, body any, err error) {
+	if c.Request.Context().Err() != nil {
+		return
+	}
+	var problem *failure
+	switch {
+	case errors.As(err, &problem):
+		writeNativeProblem(c, public, problem.status, problem.code, problem.retryable)
+	case errors.Is(err, context.DeadlineExceeded):
+		writeNativeProblem(c, public, 504, "NOVEL_DATA_TIMEOUT", true)
+	case err != nil:
+		writeNativeProblem(c, public, 503, "NOVEL_DATA_UNAVAILABLE", true)
+	case public:
+		writeJSON(c.Writer, 200, map[string]any{"resultCode": 200, "message": "OK", "body": body,
+			"guid": nil, "createDate": time.Now().In(time.FixedZone("JST", 9*3600)).Format("2006-01-02 15:04:05")})
+	default:
+		writeJSON(c.Writer, 200, body)
+	}
+}
+
+// writeNativeProblem は旧公開 Reader の body.code と内部ルートの code を維持する。
+func writeNativeProblem(c *gin.Context, public bool, status int, code string, retryable bool) {
+	if !public {
+		writeProblem(c.Writer, status, code, retryable)
+		return
+	}
+	writeJSON(c.Writer, status, map[string]any{"resultCode": status, "message": code,
+		"body": map[string]any{"code": code, "retryable": retryable}, "guid": nil, "createDate": nil})
+}
+
+// bindNative は chunked を含む要求を制限し、旧契約の構造で読み取る。
+func bindNative(c *gin.Context, dst any, limit int64) error {
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
+	if err := c.ShouldBindWith(dst, strictPreparationBinding{}); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			return &failure{413, "REQUEST_TOO_LARGE", false}
+		}
+		return &failure{400, "NOVEL_REQUEST_INVALID", false}
+	}
+	return nil
+}
+
+// routeTarget は省略と空文字を区別して受け付ける。
+func routeTarget(c *gin.Context) (string, error) {
+	query := c.Request.URL.Query()
+	return translationTarget(query.Get("targetLanguage"), query.Has("targetLanguage"))
+}
+
+// bodyTarget は旧 JSON の null・省略を韓国語に設定する。
+func bodyTarget(target *string) (string, error) {
+	if target == nil {
+		return "ko", nil
+	}
+	return translationTarget(*target, true)
+}
+
+// catalogRoute は平台、作品、ページ、言語を正規化し、利用者のセッションを源泉へ送らない。
+func (n *nativeNovel) catalogRoute(public bool, kind string) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		platform := strings.ToLower(c.Param("platform"))
+		if platform == "syosetu" {
+			platform = "syosyetu"
+		}
+		if platform != "syosyetu" && platform != "kakuyomu" {
+			nativeRouteResult(c, public, nil, &failure{422, "PLATFORM_NOT_SUPPORTED", false})
+			return
+		}
+		route := "/" + platform + "/genres"
+		query := url.Values{}
+		if kind != "genre" {
+			target, err := routeTarget(c)
+			if err != nil {
+				nativeRouteResult(c, public, nil, err)
+				return
+			}
+			page := 1
+			if c.Request.URL.Query().Has("page") {
+				page, err = strconv.Atoi(c.Query("page"))
+				if err != nil || page < 1 || page > 10000 {
+					nativeRouteResult(c, public, nil, &failure{400, "NOVEL_REQUEST_INVALID", false})
+					return
+				}
+			}
+			query.Set("page", strconv.Itoa(page))
+			query.Set("targetLanguage", target)
+		}
+		switch kind {
+		case "work":
+			first := "short"
+			if platform == "kakuyomu" {
+				first = "1"
+			}
+			ep, ok := parseEpisode(platform + "/" + c.Param("novel") + "/" + first)
+			if !ok {
+				nativeRouteResult(c, public, nil, &failure{400, "EPISODE_ID_INVALID", false})
+				return
+			}
+			route = "/" + platform + "/novels/" + ep.novel
+		case "ranking":
+			period, genre := c.Param("period"), c.Param("genre")
+			if !routeID.MatchString(period) || !routeID.MatchString(genre) {
+				nativeRouteResult(c, public, nil, &failure{400, "NOVEL_REQUEST_INVALID", false})
+				return
+			}
+			route = "/" + platform + "/ranking/novels/" + period + "/" + genre
+		case "search":
+			keyword := strings.TrimSpace(c.Query("keyword"))
+			if keyword == "" || len(keyword) > 256 {
+				nativeRouteResult(c, public, nil, &failure{400, "NOVEL_REQUEST_INVALID", false})
+				return
+			}
+			query.Set("keyword", keyword)
+			route = "/" + platform + "/search/novels"
+		}
+		result, err := n.catalogFor(c.Request.Context(), route, query)
+		nativeRouteResult(c, public, result, err)
+	}
+}
+
+// readRoute は既存の reader スナップショットを返す。
+func (n *nativeNovel) readRoute(c *gin.Context, ep episode, actor int64) (any, error) {
+	target, err := routeTarget(c)
+	if err != nil {
+		return nil, err
+	}
+	return n.reader(c.Request.Context(), ep, actor, target)
+}
+
+// startRoute は旧コマンドと同じ revision と冪等キーで非同期処理を開始する。
+func (n *nativeNovel) startRoute(c *gin.Context, ep episode, actor int64) (any, error) {
+	var in nativeTranslationCommand
+	if err := bindNative(c, &in, 350000); err != nil {
+		return nil, err
+	}
+	if in.Segment != "" {
+		return nil, &failure{400, "NOVEL_REQUEST_INVALID", false}
+	}
+	target, err := bodyTarget(in.Target)
+	if err != nil {
+		return nil, err
+	}
+	return n.startTranslation(c.Request.Context(), ep, actor, target, in)
+}
+
+// statusRoute は他の利用者または回の仕事を返さない。
+func (n *nativeNovel) statusRoute(c *gin.Context, ep episode, actor int64) (any, error) {
+	return n.jobStatus(c.Request.Context(), ep, actor, c.Param("job"))
+}
+
+// cancelRoute はその仕事の確定済み部分を残して状態を遷移させる。
+func (n *nativeNovel) cancelRoute(c *gin.Context, ep episode, actor int64) (any, error) {
+	return n.cancelTranslation(c.Request.Context(), ep, actor, c.Param("job"))
+}
+
+// repairRoute は現在のリビジョンに属する失敗区間だけを再試行する。
+func (n *nativeNovel) repairRoute(c *gin.Context, ep episode, actor int64) (any, error) {
+	ctx := c.Request.Context()
+	job, err := n.ownedJob(ctx, ep, actor, c.Param("job"))
+	if err != nil {
+		return nil, err
+	}
+	var in nativeTranslationCommand
+	if err = bindNative(c, &in, 350000); err != nil {
+		return nil, err
+	}
+	if in.Revision != job.Revision {
+		return nil, &failure{409, "SOURCE_REVISION_CHANGED", false}
+	}
+	if in.Segment != "" && job.Errors[in.Segment] == "" {
+		return nil, &failure{404, "SEGMENT_NOT_FOUND", false}
+	}
+	glossary, err := n.readGlossary(ctx, ep, actor, job.Target)
+	if err != nil {
+		return nil, err
+	}
+	if glossary.Version != job.GlossaryVersion {
+		return nil, &failure{409, "GLOSSARY_VERSION_CHANGED", false}
+	}
+	in.RetryFailed = true
+	return n.startTranslation(ctx, ep, actor, job.Target, in)
+}
+
+// glossaryReadRoute は言語と利用者で分離された辞書を返す。
+func (n *nativeNovel) glossaryReadRoute(c *gin.Context, ep episode, actor int64) (any, error) {
+	target, err := routeTarget(c)
+	if err != nil {
+		return nil, err
+	}
+	return n.readGlossary(c.Request.Context(), ep, actor, target)
+}
+
+// glossaryWriteRoute は expectedVersion の比較結果を既存ルートに返す。
+func (n *nativeNovel) glossaryWriteRoute(c *gin.Context, ep episode, actor int64) (any, error) {
+	var in struct {
+		Expected string            `json:"expectedVersion"`
+		Terms    map[string]string `json:"terms"`
+		Target   *string           `json:"targetLanguage"`
+	}
+	if err := bindNative(c, &in, 350000); err != nil {
+		return nil, err
+	}
+	target, err := bodyTarget(in.Target)
+	if err != nil {
+		return nil, err
+	}
+	return n.saveGlossary(c.Request.Context(), ep, actor, target, in.Expected, in.Terms)
+}
+
+// audioRoute は共有 Opus を優先し、旧ボイスと未公開 Qwen の個人 WAV を同じ応答で扱う。
+func (n *nativeNovel) audioRoute(c *gin.Context, ep episode, actor int64) (any, error) {
+	var in nativePlayback
+	if err := bindNative(c, &in, 350000); err != nil {
+		return nil, err
+	}
+	target, err := bodyTarget(in.Target)
+	if err != nil {
+		return nil, err
+	}
+	if in.Voice == "" {
+		in.Voice = "marin"
+	}
+	if in.Index < 0 || in.Index > 4095 || !routeID.MatchString(in.Segment) || !sourceRevision.MatchString(in.Revision) {
+		return nil, &failure{400, "NOVEL_REQUEST_INVALID", false}
+	}
+	ctx := c.Request.Context()
+	if nativeVoice(in.Voice) {
+		result, err := n.playback(ctx, ep, in)
+		var problem *failure
+		if !errors.As(err, &problem) || problem.code != "NOVEL_QWEN_AUDIO_NOT_PREPARED" {
+			return result, err
+		}
+	}
+	return n.renderPrivateWAV(ctx, ep, actor, in, target)
+}
+
+// planRoute は形式に応じ、従来の個人 WAV または共有 Opus 計画を返す。
+func (n *nativeNovel) planRoute(c *gin.Context, ep episode, actor int64) (any, error) {
+	switch c.Query("contentType") {
+	case "audio/ogg":
+		return n.audioPlan(c.Request.Context(), ep, c.Query("voice"))
+	case "", "audio/wav":
+		return n.privateWAVPlan(c.Request.Context(), ep, actor, c.Query("voice"))
+	default:
+		return nil, &failure{422, "AUDIO_PREPARATION_FORMAT_INVALID", false}
+	}
+}
+
+// uploadRoute は既存の base64 形式を受け入れ、ストレージ照合前に公開しない。
+func (n *nativeNovel) uploadRoute(c *gin.Context, ep episode, actor int64) (any, error) {
+	var in nativeUpload
+	if err := bindNative(c, &in, 6_750_000); err != nil {
+		return nil, err
+	}
+	if in.ContentType == "" || in.ContentType == "audio/wav" {
+		return n.uploadPrivateWAV(c.Request.Context(), ep, actor, in)
+	}
+	return n.savePrepared(c.Request.Context(), ep, in)
+}
+
+// publishRoute は現在版についてすべての part の検証を要求する。
+func (n *nativeNovel) publishRoute(c *gin.Context, ep episode, _ int64) (any, error) {
+	return n.publishAudio(c.Request.Context(), ep, c.Query("revision"), c.Query("voice"))
+}
