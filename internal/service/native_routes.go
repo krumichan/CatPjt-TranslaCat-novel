@@ -287,7 +287,7 @@ func (n *nativeNovel) glossaryWriteRoute(c *gin.Context, ep episode, actor int64
 	return n.saveGlossary(c.Request.Context(), ep, actor, target, in.Expected, in.Terms)
 }
 
-// audioRoute は共有 Opus を優先し、旧ボイスと未公開 Qwen の個人 WAV を同じ応答で扱う。
+// audioRoute は選択済み音声と現在の先読み量を検証し、その一片の取得・生成だけを要求する。
 func (n *nativeNovel) audioRoute(c *gin.Context, ep episode, actor int64) (any, error) {
 	var in nativePlayback
 	if err := bindNative(c, &in, 350000); err != nil {
@@ -300,14 +300,15 @@ func (n *nativeNovel) audioRoute(c *gin.Context, ep episode, actor int64) (any, 
 	if in.Voice == "" {
 		in.Voice = "marin"
 	}
-	if in.Index < 0 || in.Index > 4095 || !routeID.MatchString(in.Segment) || !sourceRevision.MatchString(in.Revision) {
+	if in.Index < 0 || in.Index > 4095 || in.BufferMs < 0 || in.BufferMs > 3_600_000 ||
+		in.Attempt < 0 || in.Attempt > 31 || !routeID.MatchString(in.Segment) || !sourceRevision.MatchString(in.Revision) {
 		return nil, &failure{400, "NOVEL_REQUEST_INVALID", false}
 	}
 	ctx := c.Request.Context()
 	if nativeVoice(in.Voice) {
-		result, err := n.playback(ctx, ep, in)
+		result, err := n.playback(ctx, c.Request.Header, ep, in)
 		var problem *failure
-		if !errors.As(err, &problem) || problem.code != "NOVEL_QWEN_AUDIO_NOT_PREPARED" {
+		if n.preparer != nil || !errors.As(err, &problem) || problem.code != "NOVEL_QWEN_AUDIO_NOT_PREPARED" {
 			return result, err
 		}
 	}

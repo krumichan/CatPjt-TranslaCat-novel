@@ -35,6 +35,7 @@ type nativeNovel struct {
 	model         string
 	fingerprint   string
 	slots         chan struct{}
+	preparer      *preparation
 }
 
 // actor は差し替えた認可ポートでも正の actor だけを採用する。
@@ -150,6 +151,7 @@ func (n *nativeNovel) cachedSource(ctx context.Context, ep episode) (nativeSourc
 // sourceFor はキャッシュが古い場合に原文境界を取得し、不変のデータと現在ポインターを一緒に確定する。
 func (n *nativeNovel) sourceFor(ctx context.Context, ep episode) (nativeSource, error) {
 	stored, fetched, err := n.cachedSource(ctx, ep)
+	hadCachedSource := err == nil
 	if err == nil && time.Since(time.UnixMilli(fetched)) < nativeCacheTTL {
 		return stored, nil
 	}
@@ -159,6 +161,12 @@ func (n *nativeNovel) sourceFor(ctx context.Context, ep episode) (nativeSource, 
 	requested := time.Now().UnixMilli()
 	fresh, err := n.source.episode(ctx, ep)
 	if err != nil {
+		// 一時障害では保存済みの原文で読み続ける。削除と不正応答はそのまま返す。
+		var upstreamFailure *failure
+		if hadCachedSource && ctx.Err() == nil && errors.As(err, &upstreamFailure) &&
+			upstreamFailure.retryable && validNativeSource(&stored) && springSourceIdentity(ep, stored) {
+			return stored, nil
+		}
 		return nativeSource{}, err
 	}
 	if !segmentNativeSource(ep, &fresh) || !validNativeSource(&fresh) || !springSourceIdentity(ep, fresh) {

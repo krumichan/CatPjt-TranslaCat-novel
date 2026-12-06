@@ -74,6 +74,9 @@ func New(ctx context.Context, cfg Config) (http.Handler, error) {
 		}
 		preparer = newPreparation(ctx, store,
 			&ttsClient{origin: ttsURL, client: &ttsHTTP, token: cfg.TTSToken, ffmpeg: cfg.FFmpegPath})
+		if native != nil {
+			native.preparer = preparer
+		}
 	}
 
 	// Gin には入出力境界のみを割り当て、Spring へ送る既存のパスとボディーを変えない。
