@@ -43,6 +43,8 @@ type nativePlayback struct {
 	Index    int     `json:"partIndex"`
 	Target   *string `json:"targetLanguage"`
 	Voice    string  `json:"voice"`
+	BufferMs int     `json:"bufferMs,omitempty"`
+	Attempt  int     `json:"retryAttempt,omitempty"`
 }
 
 // nativeVoice は既存共有 Opus の二つのプロファイルだけを受け入れる。
@@ -115,15 +117,46 @@ func (n *nativeNovel) audioPlan(ctx context.Context, ep episode, voice string) (
 		return plan{}, err
 	}
 	items := nativeParts(ep, source, voice)
-	for i, item := range items {
-		row, err := n.asset(ctx, item.Identity)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	if len(items) > 0 {
+		err = n.markReadyParts(ctx, items)
+		if err != nil {
 			return plan{}, err
 		}
-		items[i].Ready = err == nil && row.State == "READY"
 	}
 	published, err := n.published(ctx, ep, source.Revision, voice)
 	return plan{Revision: source.Revision, Parts: items, Published: published}, err
+}
+
+// markReadyParts は同じ回の既存資産を一度の問合せで照合し、元の再生順を維持する。
+func (n *nativeNovel) markReadyParts(ctx context.Context, items []part) error {
+	args := make([]any, len(items))
+	for i := range items {
+		args[i] = items[i].Identity
+	}
+
+	// 可変文字列はプレースホルダーだけで作り、識別子は SQL と別に渡す。
+	rows, err := n.db.QueryContext(ctx, `SELECT identity_hash FROM novel_go_audio_asset
+		WHERE state='READY' AND identity_hash IN (?`+strings.Repeat(",?", len(items)-1)+")", args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	ready := make(map[string]bool, len(items))
+	for rows.Next() {
+		var identity string
+		if err := rows.Scan(&identity); err != nil {
+			return err
+		}
+		ready[identity] = true
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for i := range items {
+		items[i].Ready = ready[items[i].Identity]
+	}
+	return nil
 }
 
 // upload は共用 TTS の成功応答も、手動準備と同じストレージ検証に通す。
@@ -325,8 +358,9 @@ func (n *nativeNovel) publishAudio(ctx context.Context, ep episode, revision, vo
 	return true, nil
 }
 
-// playback は公開済みの日本語 Opus を旧 Reader のオーディオ応答に載せる。
-func (n *nativeNovel) playback(ctx context.Context, ep episode, in nativePlayback) (map[string]any, error) {
+// playback は現在版の日本語 Opus 一片を返す。共用 TTS が設定されたときだけ不足分を作成する。
+// 版の変更と一時ストレージ障害はそのまま返し、別の本文や形式で合成しない。
+func (n *nativeNovel) playback(ctx context.Context, auth http.Header, ep episode, in nativePlayback) (map[string]any, error) {
 	if !nativeVoice(in.Voice) {
 		return nil, &failure{400, "NOVEL_AUDIO_VOICE_INVALID", false}
 	}
@@ -360,7 +394,7 @@ func (n *nativeNovel) playback(ctx context.Context, ep episode, in nativePlaybac
 	if err != nil {
 		return nil, err
 	}
-	if !show {
+	if !show && n.preparer == nil {
 		return nil, &failure{409, "NOVEL_QWEN_AUDIO_NOT_PREPARED", false}
 	}
 	items := nativeParts(ep, source, in.Voice)
@@ -369,21 +403,43 @@ func (n *nativeNovel) playback(ctx context.Context, ep episode, in nativePlaybac
 		return nil, &failure{409, "NOVEL_QWEN_AUDIO_NOT_PREPARED", false}
 	}
 	item := items[pos]
-	row, err := n.asset(ctx, item.Identity)
-	if errors.Is(err, sql.ErrNoRows) || err == nil && row.State != "READY" {
-		return nil, &failure{409, "NOVEL_QWEN_AUDIO_NOT_PREPARED", false}
+	row, data, err := n.playableAsset(ctx, item)
+	disposition := "shared-hit"
+	var missing *failure
+	if n.preparer != nil && errors.As(err, &missing) && missing.code == "NOVEL_QWEN_AUDIO_NOT_PREPARED" {
+		// 先行準備と同じ冪等キー・合成枠を共有し、保存後に通常のチェックサム検証を通す。
+		var prepared string
+		prepared, err = n.preparer.obtain(ctx, auth, ep, preparationRequest{
+			Revision: in.Revision, Voice: in.Voice, BufferMs: in.BufferMs, Attempt: in.Attempt,
+		}, item)
+		if err == nil {
+			row, data, err = n.playableAsset(ctx, item)
+			if prepared != "ready" {
+				disposition = "GENERATED"
+			}
+		}
 	}
-	if err != nil {
-		return nil, err
-	}
-	data, err := n.verifyAsset(ctx, item.Identity, row)
 	if err != nil {
 		return nil, err
 	}
 	return map[string]any{"revision": in.Revision, "segmentId": in.Segment, "language": "ja", "partIndex": in.Index,
 		"partCount": segments, "audioBase64": data, "contentType": preparedFormat, "durationSeconds": row.Duration,
 		"provider": "qwen", "model": preparedModel, "audioPolicyVersion": in.Voice + "-v1|" + preparedModel,
-		"cacheDisposition": "shared-hit", "traceId": jobID(), "timings": map[string]any{}}, nil
+		"cacheDisposition": disposition, "traceId": jobID(), "timings": map[string]any{}}, nil
+}
+
+// playableAsset は READY の資産だけを読み、欠損と一時的なストレージ障害を区別する。
+func (n *nativeNovel) playableAsset(ctx context.Context, item part) (nativeAsset, []byte, error) {
+	row, err := n.asset(ctx, item.Identity)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && row.State != "READY" {
+		return row, nil, &failure{409, "NOVEL_QWEN_AUDIO_NOT_PREPARED", false}
+	}
+	if err != nil {
+		return row, nil, err
+	}
+
+	data, err := n.verifyAsset(ctx, item.Identity, row)
+	return row, data, err
 }
 
 // strictOpusDuration は Spring の共有 Opus で必須の CRC、mono 20ms CBR と時刻を検証する。
