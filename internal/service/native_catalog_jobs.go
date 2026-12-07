@@ -1,20 +1,17 @@
 package service
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"net/http"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf16"
-
-	"github.com/gin-gonic/gin"
+	"translacat/novel/internal/catalog"
+	"translacat/novel/internal/identifier"
 )
 
 type novelCatalogSelector struct {
@@ -33,23 +30,8 @@ type novelCatalogStart struct {
 
 const novelCatalogQueueLimit = 5 * time.Minute
 
-type novelCatalogCard struct {
-	ID       string `json:"identifier"`
-	Rank     int    `json:"rank"`
-	Position int    `json:"sourcePosition"`
-	Title    string `json:"title"`
-	Author   string `json:"author"`
-	Synopsis string `json:"synopsis"`
-	Status   string `json:"statusText"`
-	Genre    string `json:"genreText"`
-	Short    bool   `json:"isShortStory"`
-}
-
-type novelCatalogPage struct {
-	Cards   []novelCatalogCard `json:"cards"`
-	Page    json.RawMessage    `json:"pageInfo"`
-	FetchMS int64              `json:"sourceFetchMs"`
-}
+type novelCatalogCard = catalog.Card
+type novelCatalogPage = catalog.Page
 
 type novelCatalogWork struct {
 	key, platform, language, trace string
@@ -60,53 +42,6 @@ type novelCatalogWork struct {
 var novelCatalogPeriod = regexp.MustCompile(`^[A-Za-z]{1,20}$`)
 var novelCatalogGenre = regexp.MustCompile(`^[A-Za-z0-9_]{1,20}$`)
 var novelCatalogFields = []string{"title", "author", "synopsis", "statusText"}
-
-// catalogCommandRoute は公開 path と Core の内部スナップショット path を同一状態機械へ接続する。
-func (n *nativeNovel) catalogCommandRoute(public bool, action string) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		platform := c.Param("platform")
-		if platform == "syosetu" {
-			platform = "syosyetu"
-		}
-		bad := &failure{400, "NOVEL_CATALOG_REQUEST_INVALID", false}
-		id, item := c.Param("id"), c.Param("item")
-		if (platform != "syosyetu" && platform != "kakuyomu") ||
-			(action != "start" && !novelS3Identifier.MatchString(id)) || (action == "retry" && !novelS3Identifier.MatchString(item)) {
-			nativeRouteResult(c, public, nil, bad)
-			return
-		}
-		ctx, actor := c.Request.Context(), c.GetInt64(glossaryActorKey)
-		var err error
-		switch action {
-		case "start":
-			var in novelCatalogStart
-			in.Page = 1
-			if err = bindNative(c, &in, 16_384); err == nil {
-				id, err = n.startNovelCatalog(ctx, actor, platform, in)
-			} else if problem, ok := err.(*failure); ok && problem.status == 400 {
-				err = bad
-			}
-		case "retry":
-			var in struct {
-				Key string `json:"idempotencyKey"`
-			}
-			if err = bindNative(c, &in, 4096); err == nil && novelS3Identifier.MatchString(in.Key) {
-				err = n.changeNovelCatalog(ctx, actor, platform, id, item, in.Key)
-			} else {
-				err = bad
-			}
-		case "cancel":
-			err = n.changeNovelCatalog(ctx, actor, platform, id, "", "")
-		}
-		if err != nil {
-			nativeRouteResult(c, public, nil, err)
-			return
-		}
-		result, err := n.novelCatalogSnapshot(ctx, actor, platform, id)
-		c.Header("Cache-Control", "no-store")
-		nativeRouteResult(c, public, result, err)
-	}
-}
 
 // startNovelCatalog は認可された actor 用に同一 selector の冪等な snapshot を予約する。
 func (n *nativeNovel) startNovelCatalog(ctx context.Context, actor int64, platform string, in novelCatalogStart) (string, error) {
@@ -130,12 +65,12 @@ func (n *nativeNovel) startNovelCatalog(ctx context.Context, actor int64, platfo
 			}
 		}
 		route = "/" + platform + "/ranking/novels/" + period + "/" + *selector.Genre
-	case selector.Kind == "SEARCH" && selector.Keyword != nil && strings.TrimSpace(*selector.Keyword) != "" && catalogUTF16(*selector.Keyword) <= 100:
+	case selector.Kind == "SEARCH" && selector.Keyword != nil && strings.TrimSpace(*selector.Keyword) != "" && catalog.UTF16Length(*selector.Keyword) <= 100:
 		query.Set("keyword", *selector.Keyword)
 	default:
 		return "", &failure{400, "NOVEL_CATALOG_REQUEST_INVALID", false}
 	}
-	selectorJSON, err := novelCatalogJSON(selector)
+	selectorJSON, err := catalog.Marshal(selector)
 	if err != nil {
 		return "", err
 	}
@@ -157,7 +92,7 @@ func (n *nativeNovel) startNovelCatalog(ctx context.Context, actor int64, platfo
 		return "", &failure{502, "NOVEL_CATALOG_SOURCE_UNAVAILABLE", true}
 	}
 	var page novelCatalogPage
-	if json.Unmarshal(raw, &page) != nil || !validNovelCatalogPage(platform, &page) {
+	if json.Unmarshal(raw, &page) != nil || !catalog.ValidatePage(&page, func(id string) bool { _, ok := parseEpisode(platform + "/" + id + "/1"); return ok }) {
 		return "", &failure{502, "NOVEL_CATALOG_SOURCE_INVALID", false}
 	}
 	id, work, err := n.reserveNovelCatalog(ctx, actor, platform, in.Key, selectorHash, selectorJSON, selector.Language, page)
@@ -172,7 +107,8 @@ type catalogQueries interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
-// catalogStartBinding は actor/command 所有権と selector の変更を照合する。
+// catalogStartBinding は利用者が以前に開始した要求キーを読み、スナップショット ID とセレクターのハッシュを返す。
+// 記録がなければ sql.ErrNoRows をそのまま返す。セレクターを比較する処理は呼び出し側が行う。
 func (n *nativeNovel) catalogStartBinding(ctx context.Context, storage catalogQueries, actor int64, key string) (string, string, error) {
 	var id, selector string
 	err := storage.QueryRowContext(ctx, `SELECT s.snapshot_id,s.selector_hash FROM novel_go_catalog_request r
@@ -181,51 +117,12 @@ func (n *nativeNovel) catalogStartBinding(ctx context.Context, storage catalogQu
 	return id, selector, err
 }
 
-// validNovelCatalogPage は Core の SourcePage 上限と各サイトの作品 ID を確認する。
-func validNovelCatalogPage(platform string, page *novelCatalogPage) bool {
-	if page.Cards == nil || len(page.Cards) > 50 || page.FetchMS < 0 || (len(page.Page) != 0 && page.Page[0] != '{' && string(page.Page) != "null") {
-		return false
-	}
-	if len(page.Page) == 0 || string(page.Page) == "null" {
-		page.Page = json.RawMessage(`{}`)
-	}
-	seen := map[string]bool{}
-	total := 0
-	for _, card := range page.Cards {
-		if _, ok := parseEpisode(platform + "/" + card.ID + "/1"); !ok || seen[card.ID] || card.Rank < 0 ||
-			card.Position < 0 || card.Position > 49 || strings.TrimSpace(card.Title) == "" || catalogUTF16(card.Title) > 1000 ||
-			catalogUTF16(card.Author) > 500 || catalogUTF16(card.Synopsis) > 12000 || catalogUTF16(card.Status) > 500 || catalogUTF16(card.Genre) > 500 {
-			return false
-		}
-		seen[card.ID] = true
-		total += catalogUTF16(card.Title) + catalogUTF16(card.Author) + catalogUTF16(card.Synopsis)
-	}
-	return total <= 90000
-}
-
-// catalogUTF16 は Java の文字数制限と同じコード単位を返す。
-func catalogUTF16(text string) int {
-	return len(utf16.Encode([]rune(text)))
-}
-
-// novelCatalogJSON は Jackson と同様に HTML 文字を書き換えず保存する。
-func novelCatalogJSON(value any) ([]byte, error) {
-	var body bytes.Buffer
-	encoder := json.NewEncoder(&body)
-	encoder.SetEscapeHTML(false)
-	err := encoder.Encode(value)
-	return bytes.TrimSuffix(body.Bytes(), []byte("\n")), err
-}
-
-// fields は翻訳対象の Java SourceCard.text と同じ四つのフィールドを返す。
-func (c novelCatalogCard) fields() map[string]string {
-	return map[string]string{"title": c.Title, "author": c.Author, "synopsis": c.Synopsis, "statusText": c.Status}
-}
-
-// novelCatalogCache は actor・順位から独立した Spring catalog-shared-v1 key を生成する。
+// novelCatalogCache は原文・翻訳言語・辞書とポリシーを含む、Spring 互換の共有キャッシュキーを生成する。
+// 同じ作品データなら利用者とランキング順が変わっても同じ結果を参照できる。
 func (n *nativeNovel) novelCatalogCache(platform, language string, card novelCatalogCard, terms map[string]string) string {
-	revision := hash(string(springGlossaryJSON(card.fields())))
+	revision := hash(string(springGlossaryJSON(card.TextFields())))
 	body := []byte{'['}
+	// 旧実装とキーを共有できるように、フィールドと辞書を同じ順序・エンコードでハッシュする。
 	for _, value := range []string{"catalog-shared-v1", platform, card.ID, revision, language, "catalog-v1|" + n.fingerprint} {
 		body = appendSpringJSONString(body, value)
 		body = append(body, ',')
@@ -244,6 +141,8 @@ func (n *nativeNovel) reserveNovelCatalog(ctx context.Context, actor int64, plat
 	if err = requireNovelActor(ctx, tx, actor); err != nil {
 		return "", nil, err
 	}
+
+	// actor を確認したロック中に再送を判定し、同じ要求でスナップショットを二重に作らない。
 	id, previous, err := n.catalogStartBinding(ctx, tx, actor, request)
 	if err == nil {
 		if previous != selectorHash {
@@ -254,7 +153,9 @@ func (n *nativeNovel) reserveNovelCatalog(ctx context.Context, actor int64, plat
 	if !errors.Is(err, sql.ErrNoRows) {
 		return "", nil, err
 	}
-	id, trace := jobID(), jobID()
+
+	// 新規要求の関連を先に記録し、そのスナップショットにカードと辞書の版を結び付ける。
+	id, trace := identifier.NewID(), identifier.NewID()
 	_, err = tx.ExecContext(ctx, `INSERT INTO novel_go_catalog_snapshot(snapshot_id,actor_id,platform,selector_hash,cancelled,
 		event_sequence,trace_id,source_fetch_ms,selector_json,page_json) VALUES(?,?,?,?,FALSE,0,?,?,?,?)`,
 		id, actor, platform, selectorHash, trace, page.FetchMS, selector, string(page.Page))
@@ -265,6 +166,8 @@ func (n *nativeNovel) reserveNovelCatalog(ctx context.Context, actor int64, plat
 	if err != nil {
 		return "", nil, err
 	}
+
+	// カードごとに翻訳条件を固定する。すでに確定した共通結果を利用できる場合は新しい翻訳を開始しない。
 	var work []novelCatalogWork
 	var sequence int64
 	for _, card := range page.Cards {
@@ -284,7 +187,7 @@ func (n *nativeNovel) reserveNovelCatalog(ctx context.Context, actor int64, plat
 		state, result := "PENDING", []byte("{}")
 		deadline := time.Now().Add(novelCatalogQueueLimit).UnixMilli()
 		if language == "ja" {
-			state, result = "READY", springGlossaryJSON(card.fields())
+			state, result = "READY", springGlossaryJSON(card.TextFields())
 			deadline = 0
 		}
 		insert, err := tx.ExecContext(ctx, `INSERT IGNORE INTO novel_go_catalog_result(cache_key,state,attempts,lease_until,result_json,error_code)
@@ -300,6 +203,8 @@ func (n *nativeNovel) reserveNovelCatalog(ctx context.Context, actor int64, plat
 		if err != nil {
 			return "", nil, err
 		}
+
+		// 確定済みの結果にはその場で表示順を割り当て、締切まで待つものだけをワーカー候補に残す。
 		var arrived int64
 		if state == "READY" || state == "FAILED" {
 			sequence++
@@ -308,7 +213,7 @@ func (n *nativeNovel) reserveNovelCatalog(ctx context.Context, actor int64, plat
 		if state == "PENDING" {
 			work = append(work, entry)
 		}
-		source, err := novelCatalogJSON(card)
+		source, err := catalog.Marshal(card)
 		if err != nil {
 			return "", nil, err
 		}
@@ -319,6 +224,8 @@ func (n *nativeNovel) reserveNovelCatalog(ctx context.Context, actor int64, plat
 			return "", nil, err
 		}
 	}
+
+	// カードの到着順とスナップショットの採番を同時に確定し、コミットが成功したものだけを呼び出し側が投入する。
 	_, err = tx.ExecContext(ctx, `UPDATE novel_go_catalog_snapshot SET event_sequence=? WHERE snapshot_id=?`, sequence, id)
 	if err != nil {
 		return "", nil, err
@@ -331,6 +238,8 @@ func (n *nativeNovel) enqueueNovelCatalog(work []novelCatalogWork) {
 	if len(work) == 0 {
 		return
 	}
+
+	// HTTP の切断で予約済みの仕事が消えないよう、待機はサーバーの寿命と別の締切に結び付ける。
 	go func() {
 		queue, cancel := context.WithTimeout(n.ctx, novelCatalogQueueLimit)
 		defer cancel()
@@ -362,12 +271,12 @@ func (n *nativeNovel) runNovelCatalog(work novelCatalogWork) {
 	if err != nil || count != 1 {
 		return
 	}
-	fields := work.card.fields()
+	fields := work.card.TextFields()
 	items := []nativeSegment{}
 	for _, field := range novelCatalogFields {
 		if raw := fields[field]; strings.TrimSpace(raw) != "" {
 			items = append(items, nativeSegment{ID: field, Paragraph: field, Order: len(items), ParagraphIndex: len(items),
-				End: catalogUTF16(raw), Raw: raw, Plain: raw, Ruby: []nativeRuby{}})
+				End: catalog.UTF16Length(raw), Raw: raw, Plain: raw, Ruby: []nativeRuby{}})
 		}
 	}
 	result, err := n.translator.translate(ctx, nativeTranslationInput{Revision: hash(string(springGlossaryJSON(fields))),
@@ -407,6 +316,8 @@ func (n *nativeNovel) finishNovelCatalog(ctx context.Context, key string, lease 
 		return err
 	}
 	defer tx.Rollback()
+
+	// 同じリースの試行だけが結果を確定できる。期限切れや再試行で交代した場合はイベントを出さない。
 	updated, err := tx.ExecContext(ctx, `UPDATE novel_go_catalog_result SET state=?,lease_until=0,result_json=?,error_code=?
 		WHERE cache_key=? AND state='RUNNING' AND lease_until=?`, state, springGlossaryJSON(result), code, key, lease)
 	if err != nil {
@@ -416,6 +327,8 @@ func (n *nativeNovel) finishNovelCatalog(ctx context.Context, key string, lease 
 	if err != nil || count != 1 {
 		return err
 	}
+
+	// 結果と表示順を同じコミットに含め、表示だけ先に進む状態を防ぐ。
 	err = publishNovelCatalog(ctx, tx, key, false)
 	if err != nil {
 		return err
@@ -433,6 +346,8 @@ func (n *nativeNovel) changeNovelCatalog(ctx context.Context, actor int64, platf
 	if err = requireNovelActor(ctx, tx, actor); err != nil {
 		return err
 	}
+
+	// 所有者と対象サイトのスナップショットを確認してから変更する。
 	var cancelled bool
 	var selector []byte
 	work := novelCatalogWork{platform: platform}
@@ -444,6 +359,8 @@ func (n *nativeNovel) changeNovelCatalog(ctx context.Context, actor int64, platf
 	if err != nil {
 		return err
 	}
+
+	// 取消はスナップショットだけに反映し、他のスナップショットが参照する共通結果は残す。
 	if item == "" {
 		_, err = tx.ExecContext(ctx, `UPDATE novel_go_catalog_snapshot SET cancelled=TRUE,event_sequence=event_sequence+1
 			WHERE snapshot_id=? AND cancelled=FALSE`, id)
@@ -464,6 +381,8 @@ func (n *nativeNovel) changeNovelCatalog(ctx context.Context, actor int64, platf
 	if err != nil {
 		return err
 	}
+
+	// 同じ再試行キーなら同じカードの再送として扱い、別のカードに使われたキーは拒否する。
 	var prior string
 	err = tx.QueryRowContext(ctx, `SELECT target_key FROM novel_go_catalog_request WHERE actor_id=? AND kind='retry' AND request_key=?`, actor, request).Scan(&prior)
 	if err == nil {
@@ -475,6 +394,8 @@ func (n *nativeNovel) changeNovelCatalog(ctx context.Context, actor int64, platf
 	if !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
+
+	// 共通結果をロックし、期限と試行回数を確認してから再試行を受理する。
 	var state string
 	var attempts int
 	var lease int64
@@ -493,6 +414,8 @@ func (n *nativeNovel) changeNovelCatalog(ctx context.Context, actor int64, platf
 	if !retry {
 		return tx.Commit()
 	}
+
+	// 現在の辞書を引き直さず、受理時に保存した元のカード・辞書・言語で再試行を組み立てる。
 	var selectValue novelCatalogSelector
 	for _, jsonValue := range []struct {
 		data   []byte
@@ -515,20 +438,27 @@ func (n *nativeNovel) changeNovelCatalog(ctx context.Context, actor int64, platf
 	if err = tx.Commit(); err != nil {
 		return err
 	}
+
+	// コミットの成功後にだけ外部処理へ渡し、保存に失敗した再試行を実行しない。
 	n.enqueueNovelCatalog([]novelCatalogWork{work})
 	return nil
 }
 
-// novelCatalogSnapshot は actor のカードを到着順に返し、件数は未到着を含めて算出する。
+// novelCatalogSnapshot は指定利用者のスナップショットで、到着済みカードを到着順に表示し、未到着も含めた状態と件数を返す。
+// 期限切れの作業を先に確定する。対象のスナップショットがない場合は 404、途中の DB・JSON 障害は呼び出し元に返す。
 func (n *nativeNovel) novelCatalogSnapshot(ctx context.Context, actor int64, platform, id string) (map[string]any, error) {
 	if err := n.expireNovelCatalog(ctx, actor, platform, id); err != nil {
 		return nil, err
 	}
+
+	// 期限切れ処理の後は読み取りを固定し、ヘッダーとカードを同じ DB スナップショットから作る。
 	tx, err := n.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
+
+	// カードを照会する前に利用者・サイト・スナップショット ID が合うことを確認する。
 	var cancelled bool
 	var event, fetch int64
 	var trace string
@@ -546,6 +476,8 @@ func (n *nativeNovel) novelCatalogSnapshot(ctx context.Context, actor int64, pla
 	if err = json.Unmarshal(selector, &selected); err != nil {
 		return nil, err
 	}
+
+	// カードを到着順で読み、未到着の項目は集計だけに含める。
 	rows, err := tx.QueryContext(ctx, `SELECT i.item_id,i.source_json,i.arrival_sequence,i.cached,
 		r.state,r.result_json,r.error_code FROM novel_go_catalog_item i JOIN novel_go_catalog_result r ON r.cache_key=i.cache_key
 		WHERE i.snapshot_id=? ORDER BY i.arrival_sequence,i.source_position`, id)
@@ -569,6 +501,8 @@ func (n *nativeNovel) novelCatalogSnapshot(ctx context.Context, actor int64, pla
 		} else if state == "FAILED" {
 			failed++
 		}
+
+		// 全件の状態を数えてから表示行を選び、未公開カードの原文や結果を利用者へ渡さない。
 		if arrival == 0 {
 			continue
 		}
@@ -586,7 +520,9 @@ func (n *nativeNovel) novelCatalogSnapshot(ctx context.Context, actor int64, pla
 		if code != "" {
 			value["errorCode"] = code
 		}
-		for field, raw := range card.fields() {
+
+		// 原文の欄を保持し、対象言語の結果と韓国語用の互換欄を別々に組み立てる。
+		for field, raw := range card.TextFields() {
 			var translated, ko any
 			if text, exists := translations[field]; exists && selected.Language != "ja" {
 				translated = text
@@ -603,6 +539,8 @@ func (n *nativeNovel) novelCatalogSnapshot(ctx context.Context, actor int64, pla
 	if err = rows.Err(); err != nil {
 		return nil, err
 	}
+
+	// 全ての行を読み終えた後にだけ、取消を優先して集計上の状態を確定する。
 	state := "RUNNING"
 	switch {
 	case cancelled:
@@ -642,6 +580,8 @@ func (n *nativeNovel) expireNovelCatalog(ctx context.Context, actor int64, platf
 	if err = rows.Err(); err != nil {
 		return err
 	}
+
+	// 読み取りカーソルを閉じてから候補を更新する。各候補で状態とリースを再確認する。
 	for _, work := range expired {
 		if err = n.expireNovelCatalogWork(ctx, work.key, work.state, work.lease); err != nil {
 			return err
@@ -657,6 +597,8 @@ func (n *nativeNovel) expireNovelCatalogWork(ctx context.Context, key, state str
 		return err
 	}
 	defer tx.Rollback()
+
+	// 実行前の期限切れと実行中の中断を区別し、検索時と同じ状態の行にだけ適用する。
 	code := "CATALOG_QUEUE_INTERRUPTED"
 	if state == "RUNNING" {
 		code = "CATALOG_EXECUTION_INTERRUPTED"
@@ -684,6 +626,8 @@ func publishNovelCatalog(ctx context.Context, tx *sql.Tx, key string, retry bool
 	if err != nil {
 		return err
 	}
+
+	// ロックした行を取り出して結果集合を閉じてから、同じトランザクションで各到着順を更新する。
 	type arrival struct {
 		id  string
 		seq int64
@@ -701,6 +645,8 @@ func publishNovelCatalog(ctx context.Context, tx *sql.Tx, key string, retry bool
 	if err = rows.Err(); err != nil {
 		return err
 	}
+
+	// 再試行はそのカードの到着順を外す。完了なら新しい順番を割り当て、全体の変更番号も進める。
 	for _, snapshot := range snapshots {
 		sequence := snapshot.seq + 1
 		arrived := sequence
@@ -715,17 +661,4 @@ func publishNovelCatalog(ctx context.Context, tx *sql.Tx, key string, retry bool
 		}
 	}
 	return nil
-}
-
-// registerNovelCatalog は旧 REST と内部 Core 連携の catalog job path を登録する。
-func (n *nativeNovel) registerNovelCatalog(group *gin.RouterGroup, public bool) {
-	path := "/:platform/novels/catalog"
-	if !public {
-		path = "/catalog/:platform/snapshots"
-	}
-	catalog := group.Group(path)
-	catalog.Handle(http.MethodPost, "", n.catalogCommandRoute(public, "start"))
-	catalog.GET("/:id", n.catalogCommandRoute(public, "status"))
-	catalog.POST("/:id/items/:item/retry", n.catalogCommandRoute(public, "retry"))
-	catalog.POST("/:id/cancel", n.catalogCommandRoute(public, "cancel"))
 }

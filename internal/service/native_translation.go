@@ -2,9 +2,6 @@ package service
 
 import (
 	"context"
-	"crypto/rand"
-	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,30 +10,12 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"translacat/novel/internal/translation"
 	"unicode/utf16"
 	"unicode/utf8"
 )
 
-const nativeJobLease = 2 * time.Minute
-
-type nativeJob struct {
-	Key             string
-	Shared          string
-	ID              string
-	SourceKey       string
-	Revision        string
-	Actor           int64
-	Target          string
-	GlossaryVersion string
-	State           string
-	Fence           int64
-	Lease           int64
-	Event           int64
-	Results         map[string]string
-	Errors          map[string]string
-}
-
-const nativeJobColumns = "cache_key,shared_key,job_id,source_key,revision,actor_id,target_language,glossary_version,state,fence,lease_until,event_sequence,results_json,errors_json"
+type nativeJob = translation.Job
 
 type nativeTranslationCommand struct {
 	Revision       string  `json:"revision"`
@@ -46,38 +25,9 @@ type nativeTranslationCommand struct {
 	Segment        string  `json:"segmentId"`
 }
 
-// nativeJobFrom は現在または古い保存結果のスナップショットを失敗時に使わせない。
-func nativeJobFrom(row *sql.Row) (*nativeJob, error) {
-	job := nativeJob{}
-	var results, jobErrors []byte
-	err := row.Scan(&job.Key, &job.Shared, &job.ID, &job.SourceKey, &job.Revision, &job.Actor,
-		&job.Target, &job.GlossaryVersion, &job.State, &job.Fence, &job.Lease, &job.Event, &results, &jobErrors)
-	if err != nil {
-		return nil, err
-	}
-	if json.Unmarshal(results, &job.Results) != nil || json.Unmarshal(jobErrors, &job.Errors) != nil ||
-		job.Results == nil || job.Errors == nil {
-		return nil, fmt.Errorf("invalid translation row")
-	}
-	return &job, nil
-}
-
-// readGlossary は同じ検証用 schema の、利用者・言語固有の辞書を返す。
+// readGlossary は作品・利用者・対象言語で辞書を読み、未登録の初期版を返す。
 func (n *nativeNovel) readGlossary(ctx context.Context, ep episode, actor int64, target string) (Glossary, error) {
-	out := Glossary{Version: "empty-v1", Terms: map[string]string{}, Target: target}
-	var raw []byte
-	err := n.db.QueryRowContext(ctx, `SELECT glossary_version,terms_json FROM novel_go_glossary
-		WHERE work_key=? AND actor_id=? AND target_language=?`, ep.platform+":"+ep.novel, actor, target).Scan(&out.Version, &raw)
-	if errors.Is(err, sql.ErrNoRows) {
-		return out, nil
-	}
-	if err != nil {
-		return Glossary{}, err
-	}
-	if err := json.Unmarshal(raw, &out.Terms); err != nil || out.Terms == nil {
-		return Glossary{}, fmt.Errorf("invalid glossary row")
-	}
-	return out, nil
+	return n.translations.ReadGlossary(ctx, ep.platform+":"+ep.novel, actor, target)
 }
 
 // saveGlossary は Spring の version 比較と actor・言語境界をトランザクションで保つ。
@@ -107,34 +57,11 @@ func (n *nativeNovel) saveGlossary(ctx context.Context, ep episode, actor int64,
 
 	// 未登録と並行更新を同じ一行で直列化する。比較失敗時は新規行も反映しない。
 	work := ep.platform + ":" + ep.novel
-	tx, err := n.db.BeginTx(ctx, nil)
-	if err != nil {
-		return Glossary{}, err
-	}
-	defer tx.Rollback()
-	if err = requireNovelActor(ctx, tx, actor); err != nil {
-		return Glossary{}, err
-	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO novel_go_glossary(work_key,actor_id,target_language,glossary_version,terms_json)
-		VALUES(?,?,?,'empty-v1','{}') ON DUPLICATE KEY UPDATE glossary_version=glossary_version`, work, actor, target)
-	if err != nil {
-		return Glossary{}, err
-	}
-	var current string
-	err = tx.QueryRowContext(ctx, `SELECT glossary_version FROM novel_go_glossary
-		WHERE work_key=? AND actor_id=? AND target_language=? FOR UPDATE`, work, actor, target).Scan(&current)
-	if err != nil {
-		return Glossary{}, err
-	}
-	if current != expected {
+	err := n.translations.SaveGlossary(ctx, work, actor, target, expected, version, body)
+	if errors.Is(err, translation.ErrGlossaryChanged) {
 		return Glossary{}, &failure{409, "GLOSSARY_VERSION_CHANGED", false}
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE novel_go_glossary SET glossary_version=?,terms_json=?
-		WHERE work_key=? AND actor_id=? AND target_language=?`, version, body, work, actor, target)
 	if err != nil {
-		return Glossary{}, err
-	}
-	if err = tx.Commit(); err != nil {
 		return Glossary{}, err
 	}
 	return Glossary{Version: version, Terms: terms, Target: target}, nil
@@ -146,9 +73,12 @@ func springGlossaryJSON(terms map[string]string) []byte {
 	for key := range terms {
 		keys = append(keys, key)
 	}
+	// Go のマップ順を使わず、従来と同じコード単位順で並べてからバージョン計算用のバイト列を作る。
 	sort.Slice(keys, func(i, j int) bool {
 		return slices.Compare(utf16.Encode([]rune(keys[i])), utf16.Encode([]rune(keys[j]))) < 0
 	})
+
+	// 決まった順でキーと値を同じ文字列形式にし、余分な改行を追加しない。
 	data := []byte{'{'}
 	for index, key := range keys {
 		if index > 0 {
@@ -161,8 +91,10 @@ func springGlossaryJSON(terms map[string]string) []byte {
 	return append(data, '}')
 }
 
-// appendSpringJSONString は不透明な辞書入力を JSON 文字列としてエスケープする。
+// appendSpringJSONString は辞書の文字列を Spring と同じ形式で JSON 文字列にし、受け取ったバッファの末尾へ追加する。
+// 制御文字をエスケープし、その他のルーンは UTF-8 のまま保持して互換キャッシュキーの材料にできるようにする。
 func appendSpringJSONString(target []byte, value string) []byte {
+	// キャッシュキーの一致に必要な引用符と制御文字だけを、元の文字順のままエスケープする。
 	target = append(target, '"')
 	for _, r := range value {
 		switch r {
@@ -193,29 +125,18 @@ func appendSpringJSONString(target []byte, value string) []byte {
 func (n *nativeNovel) translationKeys(ep episode, source nativeSource, target, glossary string, actor int64) (string, string) {
 	fields := []string{ep.sourceKey(), source.Revision, source.Segmentation, target, readerPolicy(target),
 		"segment-items-v2-compact", glossary, n.model}
+
+	// actor の仕事を検索するキーには actor ID を含める。同じ翻訳条件を共有可能な結果として照合するキーは別の接頭辞を使う。
 	actorKey := hash(strings.Join(append(append([]string{}, fields...), strconv.FormatInt(actor, 10), n.fingerprint), "|"))
 	sharedKey := hash(strings.Join(append(append([]string{"shared-translation-v1"}, fields...), n.fingerprint), "|"))
 	return actorKey, sharedKey
 }
 
-// jobID は公開 API が受け付ける UUID 形式の不透明な仕事 ID を生成する。
-func jobID() string {
-	var raw [16]byte
-	_, _ = rand.Read(raw[:])
-	raw[6] = (raw[6] & 15) | 64
-	raw[8] = (raw[8] & 63) | 128
-	value := hex.EncodeToString(raw[:])
-	return value[:8] + "-" + value[8:12] + "-" + value[12:16] + "-" + value[16:20] + "-" + value[20:]
-}
-
-// latestJob は現在の actor・辞書版・原文に限定したキャッシュ結果を選ぶ。
+// latestJob は利用者・原文・対象言語・辞書版を含む翻訳キャッシュの該当行を返す。
+// 該当行がなければ nil と nil を返し、DB からの読み取りに失敗した場合は元のエラーを返す。
 func (n *nativeNovel) latestJob(ctx context.Context, ep episode, source nativeSource, target string, glossary Glossary, actor int64) (*nativeJob, error) {
 	key, _ := n.translationKeys(ep, source, target, glossary.Version, actor)
-	job, err := nativeJobFrom(n.db.QueryRowContext(ctx, "SELECT "+nativeJobColumns+" FROM novel_go_translation WHERE cache_key=?", key))
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
-	return job, err
+	return n.translations.Latest(ctx, key)
 }
 
 // reader は現在の原文と、言語・辞書版に一致する確定または実行中の結果を返す。
@@ -228,6 +149,8 @@ func (n *nativeNovel) reader(ctx context.Context, ep episode, actor int64, targe
 	if err != nil {
 		return nil, err
 	}
+
+	// 原文と個人辞書の版を決めてから結果を照会する。古い版や別の対象言語の結果は表示しない。
 	job, err := n.latestJob(ctx, ep, source, target, glossary, actor)
 	if err != nil {
 		return nil, err
@@ -247,6 +170,7 @@ func (n *nativeNovel) startTranslation(ctx context.Context, ep episode, actor in
 	if source.Revision != in.Revision {
 		return nil, &failure{409, "SOURCE_REVISION_CHANGED", false}
 	}
+	// 原文のリビジョン確認後に用語集版を取り、両方を固定した仕事だけを予約する。
 	glossary, err := n.readGlossary(ctx, ep, actor, target)
 	if err != nil {
 		return nil, err
@@ -263,77 +187,18 @@ func (n *nativeNovel) startTranslation(ctx context.Context, ep episode, actor in
 	return snapshot, nil
 }
 
-// reserveJob は一つの actor コマンドに一つの仕事を結び、既完了の共有結果を接続する。
+// reserveJob は actor・原文・辞書版を固定し、保存側で同じ要求とキャッシュを確定する。
 func (n *nativeNovel) reserveJob(ctx context.Context, ep episode, source nativeSource, actor int64, target string, glossary Glossary, in nativeTranslationCommand) (*nativeJob, bool, error) {
 	key, shared := n.translationKeys(ep, source, target, glossary.Version, actor)
-	tx, err := n.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, false, err
-	}
-	defer tx.Rollback()
-	if err = requireNovelActor(ctx, tx, actor); err != nil {
-		return nil, false, err
-	}
-	res, err := tx.ExecContext(ctx, `INSERT IGNORE INTO novel_go_idempotency(actor_id,request_key,cache_key)
-		VALUES(?,?,?)`, actor, in.IdempotencyKey, key)
-	if err != nil {
-		return nil, false, err
-	}
-	added, err := res.RowsAffected()
-	if err != nil {
-		return nil, false, err
-	}
-	var bound string
-	err = tx.QueryRowContext(ctx, `SELECT cache_key FROM novel_go_idempotency
-		WHERE actor_id=? AND request_key=? FOR UPDATE`, actor, in.IdempotencyKey).Scan(&bound)
-	if err != nil {
-		return nil, false, err
-	}
-	if bound != key {
+	job, enqueue, err := n.translations.Reserve(ctx, translation.Reservation{
+		Actor: actor, RequestKey: in.IdempotencyKey, Key: key, SharedKey: shared,
+		SourceKey: ep.sourceKey(), Revision: source.Revision, Target: target,
+		GlossaryVersion: glossary.Version, RetryFailed: in.RetryFailed,
+	})
+	if errors.Is(err, translation.ErrRequestBound) {
 		return nil, false, &failure{409, "IDEMPOTENCY_KEY_CONFLICT", false}
 	}
-
-	// キャッシュは確定済みの同一入力のみを再利用する。明示的再試行は既存仕事を更新する。
-	newID := jobID()
-	state := "QUEUED"
-	results := []byte("{}")
-	err = tx.QueryRowContext(ctx, `SELECT results_json FROM novel_go_translation WHERE shared_key=?
-		AND state='SUCCEEDED' ORDER BY job_id LIMIT 1`, shared).Scan(&results)
-	if err == nil {
-		state = "SUCCEEDED"
-	} else if !errors.Is(err, sql.ErrNoRows) {
-		return nil, false, err
-	}
-	lease := time.Now().Add(nativeJobLease).UnixMilli()
-	_, err = tx.ExecContext(ctx, `INSERT INTO novel_go_translation(`+nativeJobColumns+`)
-		VALUES(?,?,?,?,?,?,?,?,?,1,?,1,?,'{}') ON DUPLICATE KEY UPDATE cache_key=cache_key`,
-		key, shared, newID, ep.sourceKey(), source.Revision, actor, target, glossary.Version, state, lease, results)
-	if err != nil {
-		return nil, false, err
-	}
-	query := "SELECT " + nativeJobColumns + " FROM novel_go_translation WHERE cache_key=? FOR UPDATE"
-	job, err := nativeJobFrom(tx.QueryRowContext(ctx, query, key))
-	if err != nil {
-		return nil, false, err
-	}
-	enqueue := job.ID == newID && job.State == "QUEUED"
-	expired := (job.State == "RUNNING" || job.State == "QUEUED") && job.Lease <= time.Now().UnixMilli()
-	if added == 1 && in.RetryFailed && (expired || job.State == "FAILED" || job.State == "CANCELLED") {
-		_, err = tx.ExecContext(ctx, `UPDATE novel_go_translation SET state='QUEUED',fence=fence+1,lease_until=?,
-			event_sequence=event_sequence+1 WHERE cache_key=?`, lease, key)
-		if err != nil {
-			return nil, false, err
-		}
-		job, err = nativeJobFrom(tx.QueryRowContext(ctx, query, key))
-		if err != nil {
-			return nil, false, err
-		}
-		enqueue = true
-	}
-	if err = tx.Commit(); err != nil {
-		return nil, false, err
-	}
-	return job, enqueue, nil
+	return job, enqueue, err
 }
 
 // translateJob は期限と fence を共有し、モデル障害が確定済みの部分を消さないようにする。
@@ -346,13 +211,8 @@ func (n *nativeNovel) translateJob(ep episode, source nativeSource, job nativeJo
 	case <-ctx.Done():
 		return
 	}
-	res, err := n.db.ExecContext(ctx, `UPDATE novel_go_translation SET state='RUNNING',event_sequence=event_sequence+1
-		WHERE cache_key=? AND fence=? AND state='QUEUED'`, job.Key, job.Fence)
-	if err != nil {
-		return
-	}
-	count, err := res.RowsAffected()
-	if err != nil || count != 1 {
+	// 実行枠を得ても、予約時の fence が一致する場合だけ RUNNING にする。取消や再試行が先なら外部を呼ばない。
+	if !n.translations.Begin(ctx, job) {
 		return
 	}
 
@@ -379,6 +239,7 @@ func (n *nativeNovel) translateJob(ep episode, source nativeSource, job nativeJo
 		batch := pending[:size]
 		translated, err := n.translator.translate(ctx, nativeTranslationInput{source.Revision, ep.sourceKey(), job.Target, n.model,
 			readerPolicy(job.Target), glossary.Terms, batch})
+		// 一部の応答だけを成功にしない。要求した全 ID の結果を検査してから、同じバッチの確定結果またはエラーを記録する。
 		valid := err == nil && len(translated) == len(batch)
 		for _, item := range batch {
 			valid = valid && strings.TrimSpace(translated[item.ID]) != "" && len(translated[item.ID]) <= 72_000
@@ -391,11 +252,12 @@ func (n *nativeNovel) translateJob(ep episode, source nativeSource, job nativeJo
 				job.Errors[item.ID] = "TRANSLATION_FAILED"
 			}
 		}
-		if !n.finishTranslationStep(ctx, job, "RUNNING") {
+		if !n.translations.FinishStep(ctx, job, "RUNNING") {
 			return
 		}
 		pending = pending[size:]
 	}
+	// 指定範囲の実行が完了しても、本文のある全パートに結果が揃った場合だけ回を成功とする。
 	state := "SUCCEEDED"
 	for _, item := range source.Segments {
 		if _, ok := job.Results[item.ID]; !ok && storyLength(item.Plain) > 0 {
@@ -403,22 +265,7 @@ func (n *nativeNovel) translateJob(ep episode, source nativeSource, job nativeJo
 			break
 		}
 	}
-	n.finishTranslationStep(ctx, job, state)
-}
-
-// finishTranslationStep は取消・回の改版・後続 lease と競合した結果を書き込まない。
-func (n *nativeNovel) finishTranslationStep(ctx context.Context, job nativeJob, state string) bool {
-	results, _ := json.Marshal(job.Results)
-	jobErrors, _ := json.Marshal(job.Errors)
-	res, err := n.db.ExecContext(ctx, `UPDATE novel_go_translation SET state=?,results_json=?,errors_json=?,
-		event_sequence=event_sequence+1 WHERE cache_key=? AND fence=? AND state='RUNNING'
-		AND EXISTS(SELECT 1 FROM novel_go_source_current WHERE source_key=? AND revision=?)`,
-		state, results, jobErrors, job.Key, job.Fence, job.SourceKey, job.Revision)
-	if err != nil {
-		return false
-	}
-	count, err := res.RowsAffected()
-	return err == nil && count == 1
+	n.translations.FinishStep(ctx, job, state)
 }
 
 // ownedJob は URL、仕事 ID、JWT の actor が全て一致した場合だけ結果を取得する。
@@ -426,23 +273,11 @@ func (n *nativeNovel) ownedJob(ctx context.Context, ep episode, actor int64, id 
 	if !routeID.MatchString(id) {
 		return nil, &failure{400, "NOVEL_REQUEST_INVALID", false}
 	}
-	job, err := nativeJobFrom(n.db.QueryRowContext(ctx, "SELECT "+nativeJobColumns+
-		" FROM novel_go_translation WHERE job_id=? AND source_key=? AND actor_id=?", id, ep.sourceKey(), actor))
-	if errors.Is(err, sql.ErrNoRows) {
+	job, err := n.translations.Owned(ctx, ep.sourceKey(), actor, id)
+	if errors.Is(err, translation.ErrJobMissing) {
 		return nil, &failure{404, "JOB_NOT_FOUND", false}
 	}
-	if err != nil {
-		return nil, err
-	}
-	if (job.State == "QUEUED" || job.State == "RUNNING") && job.Lease <= time.Now().UnixMilli() {
-		_, err = n.db.ExecContext(ctx, `UPDATE novel_go_translation SET state='FAILED',fence=fence+1,event_sequence=event_sequence+1
-			WHERE cache_key=? AND fence=? AND state IN ('QUEUED','RUNNING') AND lease_until<=?`, job.Key, job.Fence, time.Now().UnixMilli())
-		if err != nil {
-			return nil, err
-		}
-		return nativeJobFrom(n.db.QueryRowContext(ctx, "SELECT "+nativeJobColumns+" FROM novel_go_translation WHERE cache_key=?", job.Key))
-	}
-	return job, nil
+	return job, err
 }
 
 // jobStatus は現在版と独立した履歴の原文から表示を復元する。
@@ -451,9 +286,10 @@ func (n *nativeNovel) jobStatus(ctx context.Context, ep episode, actor int64, id
 	if err != nil {
 		return nil, err
 	}
+
+	// 現在の配信ページではなく、仕事を開始した版を読み直して同じ本文と訳文を組み立てる。
 	var source nativeSource
-	var data []byte
-	err = n.db.QueryRowContext(ctx, `SELECT source_json FROM novel_go_source_revision WHERE source_key=? AND revision=?`, ep.sourceKey(), job.Revision).Scan(&data)
+	data, err := n.translations.ReadSourceRevision(ctx, ep.sourceKey(), job.Revision)
 	if err != nil {
 		return nil, err
 	}
@@ -469,8 +305,9 @@ func (n *nativeNovel) cancelTranslation(ctx context.Context, ep episode, actor i
 	if err != nil {
 		return nil, err
 	}
-	_, err = n.db.ExecContext(ctx, `UPDATE novel_go_translation SET state='CANCELLED',fence=fence+1,event_sequence=event_sequence+1
-		WHERE cache_key=? AND fence=? AND state IN ('QUEUED','RUNNING')`, job.Key, job.Fence)
+
+	// 照会後に仕事が完了していた場合には既存結果を残し、取消後の状態を同じ所有者で再読する。
+	err = n.translations.Cancel(ctx, *job)
 	if err != nil {
 		return nil, err
 	}

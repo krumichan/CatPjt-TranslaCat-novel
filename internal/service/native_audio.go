@@ -4,18 +4,19 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
-	"encoding/binary"
 	"errors"
 	"net/http"
 	"os"
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
+	"translacat/novel/internal/identifier"
+	"translacat/novel/internal/narration"
 )
 
 const nativeAudioLease = 60 * time.Second
 
+// nativeAsset は資産の状態と、特定の保存試行で確認したオブジェクトの属性を保持する。
 type nativeAsset struct {
 	State    string
 	Attempts int
@@ -26,6 +27,7 @@ type nativeAsset struct {
 	Duration float64
 }
 
+// nativeUpload は現在の原文の区間と照合する音声入力。Data は要求から復号したバイト列を持つ。
 type nativeUpload struct {
 	Revision    string `json:"revision"`
 	Segment     string `json:"segmentId"`
@@ -36,6 +38,7 @@ type nativeUpload struct {
 	ContentType string `json:"contentType"`
 }
 
+// nativePlayback は表示中の版、区間、分割番号、言語と音声プロファイルを指定する。
 type nativePlayback struct {
 	Revision     string  `json:"revision"`
 	Segment      string  `json:"segmentId"`
@@ -48,26 +51,6 @@ type nativePlayback struct {
 	AfterSegment string  `json:"afterSegmentId,omitempty"`
 }
 
-// nativeVoice は既存共有 Opus の二つのプロファイルだけを受け入れる。
-func nativeVoice(voice string) bool {
-	return voice == "qwen-prepared-01" || voice == "qwen-prepared-02"
-}
-
-// speechChunks は Java の 1200 UTF-8 バイト単位をコードポイント境界で再現する。
-func speechChunks(text string) []string {
-	var chunks []string
-	start, used := 0, 0
-	for offset, r := range text {
-		size := utf8.RuneLen(r)
-		if used+size > 1200 {
-			chunks = append(chunks, text[start:offset])
-			start, used = offset, 0
-		}
-		used += size
-	}
-	return append(chunks, text[start:])
-}
-
 // nativeParts は発行前後で同一の SHA-256 と part identity を生成する。
 func nativeParts(ep episode, source nativeSource, voice string) []part {
 	parts := make([]part, 0, len(source.Segments))
@@ -75,7 +58,9 @@ func nativeParts(ep episode, source nativeSource, voice string) []part {
 		if storyLength(segment.Plain) == 0 {
 			continue
 		}
-		for index, text := range speechChunks(segment.Plain) {
+
+		// 分割後の本文と音声条件でキーを固定し、準備時と再生時で同じオブジェクトを探せるようにする。
+		for index, text := range narration.SpeechChunks(segment.Plain) {
 			textHash := hash(text)
 			key := hash(strings.Join([]string{ep.sourceKey(), "shared-audio", "ja", strconv.Itoa(index),
 				textHash, voice + "-v1", preparedModel, "opus-24k-v1"}, "|"))
@@ -85,7 +70,8 @@ func nativeParts(ep episode, source nativeSource, voice string) []part {
 	return parts
 }
 
-// nativeAssetFrom は予約済みのオブジェクトと検証した長さを一緒に読み出す。
+// nativeAssetFrom は音声行の状態・リース・保存された検証情報を読み出す。
+// 列の並びは呼び出し元の照会と対応する。該当なしや列の読み取り失敗は sql.Row のエラーを返す。
 func nativeAssetFrom(row *sql.Row) (nativeAsset, error) {
 	var out nativeAsset
 	err := row.Scan(&out.State, &out.Attempts, &out.Lease, &out.Key, &out.Checksum, &out.Bytes, &out.Duration)
@@ -110,13 +96,14 @@ func (n *nativeNovel) plan(ctx context.Context, auth http.Header, ep episode, vo
 
 // audioPlan は保存済みの資産と明示発行済みの回を別々に表示する。
 func (n *nativeNovel) audioPlan(ctx context.Context, ep episode, voice string) (plan, error) {
-	if !nativeVoice(voice) {
+	if !narration.SharedVoice(voice) {
 		return plan{}, &failure{400, "NOVEL_AUDIO_VOICE_INVALID", false}
 	}
 	source, err := n.sourceFor(ctx, ep)
 	if err != nil {
 		return plan{}, err
 	}
+	// 現在の原文から資産キーを生成してから保存状態を読む。各パートの READY と回全体の公開は別に返す。
 	items := nativeParts(ep, source, voice)
 	if len(items) > 0 {
 		err = n.markReadyParts(ctx, items)
@@ -124,6 +111,8 @@ func (n *nativeNovel) audioPlan(ctx context.Context, ep episode, voice string) (
 			return plan{}, err
 		}
 	}
+
+	// 全パートが READY でも、別に管理する公開行が無ければ再生可とはしない。
 	published, err := n.published(ctx, ep, source.Revision, voice)
 	return plan{Revision: source.Revision, Parts: items, Published: published}, err
 }
@@ -160,16 +149,20 @@ func (n *nativeNovel) markReadyParts(ctx context.Context, items []part) error {
 	return nil
 }
 
-// upload は共用 TTS の成功応答も、手動準備と同じストレージ検証に通す。
+// upload は共用 TTS の成功応答を、原文版・分割位置・音声で識別して保存する。
+// 認証に失敗した場合は保存せず、手動準備と同じストレージ検証に通す。
 func (n *nativeNovel) upload(ctx context.Context, auth http.Header, ep episode, revision, voice string, item part, data []byte) error {
 	if _, denied := n.actor(ctx, auth.Get("Authorization")); denied != nil {
 		return denied
 	}
+
+	// 認証が成功してから、原文と断片の識別情報を付けて共通の準備済み音声経路へ渡す。
 	_, err := n.savePrepared(ctx, ep, nativeUpload{revision, item.Segment, item.Index, voice, item.TextHash, data, preparedFormat})
 	return err
 }
 
-// reserveAudio はオブジェクト書き込みより前に lease と attempt キーを永続化する。
+// reserveAudio は指定された資産を書ける試行を一件確保する。
+// READY は再利用し、他の有効な試行があれば再試行できる 503 を返す。新しいキーはコミット後に使用する。
 func (n *nativeNovel) reserveAudio(ctx context.Context, id string) (nativeAsset, error) {
 	tx, err := n.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -181,6 +174,8 @@ func (n *nativeNovel) reserveAudio(ctx context.Context, id string) (nativeAsset,
 	if err != nil {
 		return nativeAsset{}, err
 	}
+
+	// 行を用意した後にロック付きで読み直す。同時に進んだ試行もここで確認してから次の番号を割り当てる。
 	row, err := nativeAssetFrom(tx.QueryRowContext(ctx, "SELECT "+nativeAssetColumns+" FROM novel_go_audio_asset WHERE identity_hash=? FOR UPDATE", id))
 	if err != nil {
 		return nativeAsset{}, err
@@ -191,6 +186,7 @@ func (n *nativeNovel) reserveAudio(ctx context.Context, id string) (nativeAsset,
 	if row.State == "UPLOADING" && row.Lease > time.Now().UnixMilli() {
 		return nativeAsset{}, &failure{503, "NOVEL_AUDIO_PREPARATION_BUSY", true}
 	}
+	// 既存の READY と有効なリースを除いた後、試行ごとのキーを作る。古いアップロードが同じ物理キーを上書きしない。
 	row.Attempts++
 	row.Key = "novel/audio/v1/" + id + "/" + strconv.Itoa(row.Attempts) + ".ogg"
 	row.Lease = time.Now().Add(nativeAudioLease).UnixMilli()
@@ -205,12 +201,14 @@ func (n *nativeNovel) reserveAudio(ctx context.Context, id string) (nativeAsset,
 
 // savePrepared は現在リビジョン、CRC、内容ハッシュと attempt を確認してから READY を確定する。
 func (n *nativeNovel) savePrepared(ctx context.Context, ep episode, in nativeUpload) (map[string]string, error) {
-	if !nativeVoice(in.Voice) {
+	if !narration.SharedVoice(in.Voice) {
 		return nil, &failure{400, "NOVEL_AUDIO_VOICE_INVALID", false}
 	}
 	if in.ContentType != preparedFormat {
 		return nil, &failure{422, "AUDIO_PREPARATION_FORMAT_INVALID", false}
 	}
+
+	// 受け入れる音声条件を絞った後、要求の版・区間・本文ハッシュが現在の原文を指すか確認する。
 	source, err := n.sourceFor(ctx, ep)
 	if err != nil {
 		return nil, err
@@ -227,7 +225,8 @@ func (n *nativeNovel) savePrepared(ctx context.Context, ep episode, in nativeUpl
 	if item.TextHash != in.TextSHA {
 		return nil, &failure{409, "AUDIO_PREPARATION_TEXT_CHANGED", false}
 	}
-	duration, valid := strictOpusDuration(in.Data)
+	// 現在の原文に対応する入力だけを Opus として検証し、形式不正の要求には書き込みリースを発行しない。
+	duration, valid := narration.OpusDuration(in.Data)
 	if !valid {
 		return nil, &failure{422, "AUDIO_PREPARATION_OPUS_INVALID", false}
 	}
@@ -243,6 +242,8 @@ func (n *nativeNovel) savePrepared(ctx context.Context, ep episode, in nativeUpl
 		}
 		return map[string]string{"identity": item.Identity, "cacheDisposition": "shared-hit"}, nil
 	}
+
+	// 永続ストアへ書いた直後に読み戻す。実際に取得できる同じバイト列だけを READY の候補にする。
 	if err = n.objects.Put(ctx, asset.Key, in.Data); err != nil {
 		return nil, &failure{503, "NOVEL_AUDIO_STORE_UNAVAILABLE", true}
 	}
@@ -250,6 +251,8 @@ func (n *nativeNovel) savePrepared(ctx context.Context, ep episode, in nativeUpl
 	if err != nil || !bytes.Equal(content, in.Data) {
 		return nil, &failure{503, "NOVEL_AUDIO_STORE_UNAVAILABLE", true}
 	}
+
+	// 保存中に原文が切り替わった場合や試行が交代した場合は、古いオブジェクトを READY にしない。
 	res, err := n.db.ExecContext(ctx, `UPDATE novel_go_audio_asset SET state='READY',lease_until=0,
 		checksum_sha256=?,byte_size=?,duration_seconds=? WHERE identity_hash=? AND attempts=? AND state='UPLOADING'
 		AND EXISTS(SELECT 1 FROM novel_go_source_current WHERE source_key=? AND revision=?)`,
@@ -273,6 +276,7 @@ func (n *nativeNovel) verifyAsset(ctx context.Context, id string, row nativeAsse
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, &failure{503, "NOVEL_AUDIO_STORE_UNAVAILABLE", true}
 	}
+	// 消失・破損は確認した試行の READY だけを解除する。一時的なストア障害や後続の試行には適用しない。
 	if err != nil || len(content) != row.Bytes || hash(string(content)) != row.Checksum {
 		_, writeErr := n.db.ExecContext(ctx, `UPDATE novel_go_audio_asset SET state='MISSING'
 			WHERE identity_hash=? AND attempts=? AND state='READY'`, id, row.Attempts)
@@ -284,7 +288,8 @@ func (n *nativeNovel) verifyAsset(ctx context.Context, id string, row nativeAsse
 	return content, nil
 }
 
-// published は回と音声プロファイル単位の公開フラグを確認する。
+// published は回・改訂・音声の組に公開記録があるか調べる。
+// 記録がなければ false と nil、照会に失敗すれば false とエラーを返す。
 func (n *nativeNovel) published(ctx context.Context, ep episode, revision, voice string) (bool, error) {
 	var row int
 	err := n.db.QueryRowContext(ctx, `SELECT 1 FROM novel_go_audio_publication WHERE source_key=? AND revision=? AND voice=?`,
@@ -295,7 +300,8 @@ func (n *nativeNovel) published(ctx context.Context, ep episode, revision, voice
 	return err == nil, err
 }
 
-// publishAudio は全 part のストレージを確認した後、source current と合わせて公開する。
+// publishAudio は指定された現在版の全区間が準備済みなら、同じ音声プロファイルの公開を記録する。
+// 古い版や不足する区間は 409 を返す。すでに同じ版を公開している場合にも呼び出せる。
 func (n *nativeNovel) publishAudio(ctx context.Context, ep episode, revision, voice string) (bool, error) {
 	current, err := n.audioPlan(ctx, ep, voice)
 	if err != nil {
@@ -307,6 +313,8 @@ func (n *nativeNovel) publishAudio(ctx context.Context, ep episode, revision, vo
 	if len(current.Parts) == 0 {
 		return false, &failure{409, "NOVEL_QWEN_AUDIO_NOT_PREPARED", false}
 	}
+
+	// DB の公開取引を開く前に、重複しない資産をストアから読み戻して試行番号を記録する。
 	checked := make(map[string]int)
 	for _, item := range current.Parts {
 		if _, ok := checked[item.Identity]; ok {
@@ -339,6 +347,8 @@ func (n *nativeNovel) publishAudio(ctx context.Context, ep episode, revision, vo
 	if latest != revision {
 		return false, &failure{409, "SOURCE_REVISION_CHANGED", false}
 	}
+
+	// 原文の版をロックした後、読み戻したときと同じ試行が READY か確認してから公開行を挿入する。
 	for id, attempt := range checked {
 		var state string
 		err = tx.QueryRowContext(ctx, `SELECT state FROM novel_go_audio_asset WHERE identity_hash=? AND attempts=?`, id, attempt).Scan(&state)
@@ -362,7 +372,7 @@ func (n *nativeNovel) publishAudio(ctx context.Context, ep episode, revision, vo
 // playback は現在版の日本語 Opus 一片を返す。共用 TTS が設定されたときだけ不足分を作成する。
 // 版の変更と一時ストレージ障害はそのまま返し、別の本文や形式で合成しない。
 func (n *nativeNovel) playback(ctx context.Context, auth http.Header, ep episode, in nativePlayback) (map[string]any, error) {
-	if !nativeVoice(in.Voice) {
+	if !narration.SharedVoice(in.Voice) {
 		return nil, &failure{400, "NOVEL_AUDIO_VOICE_INVALID", false}
 	}
 	if in.Language != "ja" {
@@ -378,10 +388,12 @@ func (n *nativeNovel) playback(ctx context.Context, auth http.Header, ep episode
 	if source.Revision != in.Revision {
 		return nil, &failure{409, "SOURCE_REVISION_CHANGED", false}
 	}
+
+	// 現在版の本文から有効な分割範囲を求める。公開状態と別に、不正な区間や番号を区別する。
 	segments := 0
 	for _, s := range source.Segments {
 		if s.ID == in.Segment {
-			segments = len(speechChunks(s.Plain))
+			segments = len(narration.SpeechChunks(s.Plain))
 			break
 		}
 	}
@@ -391,6 +403,8 @@ func (n *nativeNovel) playback(ctx context.Context, auth http.Header, ep episode
 	if in.Index >= segments {
 		return nil, &failure{400, "AUDIO_PART_INVALID", false}
 	}
+
+	// 版と分割を確定した後に公開状態を調べる。READY の資産でも公開前にはストアから配信しない。
 	show, err := n.published(ctx, ep, in.Revision, in.Voice)
 	if err != nil {
 		return nil, err
@@ -450,7 +464,7 @@ func (n *nativeNovel) playback(ctx context.Context, auth http.Header, ep episode
 	reply := map[string]any{"revision": in.Revision, "segmentId": in.Segment, "language": "ja", "partIndex": in.Index,
 		"partCount": segments, "audioBase64": data, "contentType": preparedFormat, "durationSeconds": row.Duration,
 		"provider": "qwen", "model": preparedModel, "audioPolicyVersion": in.Voice + "-v1|" + preparedModel,
-		"cacheDisposition": disposition, "traceId": jobID(), "timings": timings}
+		"cacheDisposition": disposition, "traceId": identifier.NewID(), "timings": timings}
 	// Novel の保存ミスだけでは TTS の再利用を判定できないため、現在の新規合成を別の項目で示す。
 	if fresh {
 		reply["freshSynthesis"] = true
@@ -493,112 +507,4 @@ func (n *nativeNovel) playableAsset(ctx context.Context, item part) (nativeAsset
 
 	data, err := n.verifyAsset(ctx, item.Identity, row)
 	return row, data, err
-}
-
-// strictOpusDuration は Spring の共有 Opus で必須の CRC、mono 20ms CBR と時刻を検証する。
-func strictOpusDuration(data []byte) (float64, bool) {
-	if len(data) > ttsOpusLimit {
-		return 0, false
-	}
-	order := binary.LittleEndian
-	var offset, page int
-	var serial uint32
-	var before, packets int64
-	var skip uint16
-	ended := false
-	for offset < len(data) && !ended {
-		if len(data)-offset < 27 || string(data[offset:offset+4]) != "OggS" || data[offset+4] != 0 {
-			return 0, false
-		}
-		flags, segments := data[offset+5], int(data[offset+26])
-		body := offset + 27 + segments
-		if segments == 0 || body > len(data) || order.Uint32(data[offset+18:offset+22]) != uint32(page) {
-			return 0, false
-		}
-		end := body
-		for _, value := range data[offset+27 : body] {
-			end += int(value)
-		}
-		if end > len(data) || order.Uint32(data[offset+22:offset+26]) != oggCRC(data[offset:end]) {
-			return 0, false
-		}
-		samples := int64(order.Uint64(data[offset+6 : offset+14]))
-		pageSerial := order.Uint32(data[offset+14 : offset+18])
-		if page == 0 {
-			if flags != 2 || samples != 0 || segments != 1 || end-body != 19 || string(data[body:body+8]) != "OpusHead" ||
-				data[body+8] != 1 || data[body+9] != 1 || data[body+18] != 0 {
-				return 0, false
-			}
-			serial = pageSerial
-			skip = order.Uint16(data[body+10 : body+12])
-		} else if pageSerial != serial {
-			return 0, false
-		} else if page == 1 {
-			if flags != 0 || samples != 0 || end-body < 16 || string(data[body:body+8]) != "OpusTags" || data[body-1] == 255 {
-				return 0, false
-			}
-		} else {
-			if flags != 0 && flags != 4 {
-				return 0, false
-			}
-			for index, size := range data[offset+27 : body] {
-				begin := body + 60*index
-				if size != 60 || begin+60 > end || !mono20ms(data[begin:begin+60]) {
-					return 0, false
-				}
-			}
-			packets += int64(segments)
-			expected := packets * 960
-			ended = flags == 4
-			if samples <= before || samples > expected || ended && samples <= expected-960 || !ended && samples != expected {
-				return 0, false
-			}
-			before = samples
-		}
-		offset = end
-		page++
-	}
-	if !ended || offset != len(data) || before <= int64(skip) {
-		return 0, false
-	}
-	return float64(before-int64(skip)) / 48000, true
-}
-
-// mono20ms は PCM の各 960 サンプルに相当するモノラル Opus パケットだけを選ぶ。
-func mono20ms(packet []byte) bool {
-	toc := packet[0]
-	if toc&4 != 0 {
-		return false
-	}
-	cfg := toc >> 3
-	var samples int
-	switch {
-	case cfg < 12:
-		samples = []int{480, 960, 1920, 2880}[cfg&3]
-	case cfg < 16:
-		samples = 480 * (1 + int(cfg&1))
-	default:
-		samples = 120 << uint(cfg&3)
-	}
-	framing := toc & 3
-	return samples == 960 && (framing == 0 || framing == 3 && packet[1]&63 == 1 && (packet[1]&64 == 0 || packet[2] <= 57))
-}
-
-// oggCRC はチェックサム欄を 0 として MPEG-2 型多項式を評価する。
-func oggCRC(page []byte) uint32 {
-	var crc uint32
-	for index, value := range page {
-		if index >= 22 && index < 26 {
-			value = 0
-		}
-		crc ^= uint32(value) << 24
-		for i := 0; i < 8; i++ {
-			if crc&0x80000000 != 0 {
-				crc = (crc << 1) ^ 0x04c11db7
-			} else {
-				crc <<= 1
-			}
-		}
-	}
-	return crc
 }

@@ -150,21 +150,28 @@ func registerPublic(routes *gin.Engine, handler gin.HandlerFunc) {
 	bind(admin, "/:episode/publication", http.MethodPut)
 }
 
-// endpoint はプロトコル用の固定 URL を検証する。
+// endpoint は設定値から HTTP(S) の上流 URL を取得する。空の設定は未構成を表す nil を返す。
+// 認証情報・クエリ・フラグメントは許容せず、originOnly の場合はルート以外のパスも拒否する。
 func endpoint(raw string, originOnly bool) (*url.URL, error) {
 	if raw == "" {
 		return nil, nil
 	}
 	u, err := url.Parse(raw)
-	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") ||
-		u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" ||
+	if err != nil ||
+		u.Hostname() == "" ||
+		(u.Scheme != "http" && u.Scheme != "https") ||
+		u.User != nil ||
+		u.RawQuery != "" ||
+		u.Fragment != "" ||
+		u.Opaque != "" ||
 		(originOnly && u.Path != "" && u.Path != "/") {
 		return nil, fmt.Errorf("expected an HTTP(S) URL without credentials, query or fragment")
 	}
 	return u, nil
 }
 
-// transport は作業に明示された上流へ直接接続し、環境プロキシにセッションを渡さない。
+// transport は接続と応答ヘッダーの時間制限を設定した専用 HTTP トランスポートを返す。
+// 上流へ直接接続し、環境変数で選ばれたプロキシには転送しない。
 func transport() *http.Transport {
 	t := http.DefaultTransport.(*http.Transport).Clone()
 	t.Proxy = nil
@@ -173,11 +180,14 @@ func transport() *http.Transport {
 	return t
 }
 
-// proxy は Spring の認可・応答・セッションヘッダーを維持する。
+// proxy は設定済みの Spring へ要求を転送し、バックエンドが返した応答とセッションを維持する。
+// 接続先がなければ nil。転送処理に失敗したときは、再試行可能な 502 の公開エラーに変換する。
 func proxy(target *url.URL) http.Handler {
 	if target == nil {
 		return nil
 	}
+
+	// 固定した上流へ転送してから、依存先に接続できない場合だけ共通のエラー構造を返す。
 	upstream := &httputil.ReverseProxy{
 		Transport: transport(),
 		Rewrite: func(r *httputil.ProxyRequest) {
@@ -206,7 +216,8 @@ func writeProblem(w http.ResponseWriter, status int, code string, retryable bool
 	writeJSON(w, status, map[string]any{"code": code, "retryable": retryable})
 }
 
-// writeJSON は準備結果をブラウザーや共有キャッシュに保存させない。
+// writeJSON は指定コードと JSON を応答として書き、ブラウザーや共有キャッシュには保存しないよう設定する。
+// ヘッダーは先に送るため、後続のエンコード結果で HTTP コードを変更しない。
 func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")

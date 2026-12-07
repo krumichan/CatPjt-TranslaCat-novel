@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"translacat/novel/internal/adapters/mysqltranslation"
+	"translacat/novel/internal/translation"
 	"unicode/utf16"
 	"unicode/utf8"
 )
@@ -25,6 +27,7 @@ type nativeNovel struct {
 	db            *sql.DB
 	source        sourceProvider
 	translator    translationProvider
+	translations  translation.Store
 	objects       NovelObjectStore
 	wav           *nativeHTTPProvider
 	wavSlots      chan struct{}
@@ -38,7 +41,7 @@ type nativeNovel struct {
 	preparer      *preparation
 }
 
-// actor は差し替えた認可ポートでも正の actor だけを採用する。
+// actor は認証ポートが確認した正の利用者 ID を DB の退会済み記録と照合する。退会済みなら 403、DB 障害ならそのエラーを返す。
 func (n *nativeNovel) actor(ctx context.Context, authorization string) (int64, error) {
 	actor, err := n.authority.Actor(ctx, authorization)
 	if err != nil {
@@ -47,6 +50,8 @@ func (n *nativeNovel) actor(ctx context.Context, authorization string) (int64, e
 	if actor <= 0 {
 		return 0, &failure{403, "NOVEL_ADMIN_REQUIRED", false}
 	}
+
+	// 認証が成立した後で退会状態を確認する。行なしだけが処理継続で、DB 障害は認可成功と扱わない。
 	var deleted int
 	err = n.db.QueryRowContext(ctx, "SELECT 1 FROM novel_go_deleted_actor WHERE actor_id=?", actor).Scan(&deleted)
 	if err == nil {
@@ -58,11 +63,14 @@ func (n *nativeNovel) actor(ctx context.Context, authorization string) (int64, e
 	return actor, nil
 }
 
-// newNative は互換プロキシと異なるデータ所有権で稼働するサービスを構成する。
+// newNative は構成がある場合に、認証、原文・翻訳・音声の接続先、DB とオブジェクト保管を検証して組み立てる。
+// 構成の省略は nil を返し、必要な接続先や個人音声の削除機能が不足する場合は初期化に失敗する。
 func newNative(ctx context.Context, cfg *NativeConfig, encodedSecret string) (*nativeNovel, error) {
 	if cfg == nil {
 		return nil, nil
 	}
+
+	// 認証ポートの指定を優先し、未指定の構成では既存ゲートウェイの署名契約を使う。
 	authority := cfg.Authority
 	if authority == nil {
 		legacy, err := newGlossary(SQLGlossary{DB: cfg.DB}, encodedSecret)
@@ -71,6 +79,8 @@ func newNative(ctx context.Context, cfg *NativeConfig, encodedSecret string) (*n
 		}
 		authority = nativeGatewayAuthority{legacy.secret}
 	}
+
+	// 原文の標準取得先を先に作り、媒体別の HTML 設定がある場合だけ置き換える。
 	upstream, err := nativeProvider(cfg.SourceURL, cfg.SourceToken)
 	if err != nil {
 		return nil, err
@@ -79,6 +89,8 @@ func newNative(ctx context.Context, cfg *NativeConfig, encodedSecret string) (*n
 	if err != nil {
 		return nil, err
 	}
+
+	// 音声とルビは有効にされた接続だけを構成する。退会資格は他の接続と共有できない。
 	var wav *nativeHTTPProvider
 	if cfg.WAVURL != "" || cfg.WAVToken != "" {
 		wav, err = nativeProvider(cfg.WAVURL, cfg.WAVToken)
@@ -98,11 +110,15 @@ func newNative(ctx context.Context, cfg *NativeConfig, encodedSecret string) (*n
 		cfg.AccountDeletionToken == cfg.TranslationToken || cfg.AccountDeletionToken == cfg.RubyToken) {
 		return nil, fmt.Errorf("invalid Novel deletion service token")
 	}
+
+	// 保存に必要な DB と Java 互換のモデル設定を確認してから保管先を選ぶ。
 	translator, err := nativeProvider(cfg.TranslationURL, cfg.TranslationToken)
 	if err != nil {
 		return nil, err
 	}
-	if cfg.DB == nil || !nativeModelName.MatchString(cfg.TranslationModel) || !sourceRevision.MatchString(cfg.TranslationFingerprint) {
+	if cfg.DB == nil ||
+		!nativeModelName.MatchString(cfg.TranslationModel) ||
+		!sourceRevision.MatchString(cfg.TranslationFingerprint) {
 		return nil, fmt.Errorf("native Novel needs DB, model and Spring options fingerprint")
 	}
 	objects := cfg.Objects
@@ -118,12 +134,15 @@ func newNative(ctx context.Context, cfg *NativeConfig, encodedSecret string) (*n
 		}
 		objects = nativeDiskStorage{cfg.ObjectDirectory}
 	}
+
+	// 個人オブジェクトを作成または削除する構成では、削除機能を初期化時点で確認する。
 	if cfg.AccountDeletionToken != "" || wav != nil {
 		if _, supported := objects.(novelPrivateObjects); !supported {
 			return nil, fmt.Errorf("Novel personal audio needs private object deletion")
 		}
 	}
-	return &nativeNovel{ctx: ctx, db: cfg.DB, source: source, translator: translator, objects: objects, wav: wav, ruby: ruby,
+	return &nativeNovel{ctx: ctx, db: cfg.DB, source: source, translator: translator,
+		translations: mysqltranslation.New(cfg.DB, requireNovelActor), objects: objects, wav: wav, ruby: ruby,
 		wavSlots: make(chan struct{}, 4), wavWait: make(chan struct{}, 24),
 		deletionToken: cfg.AccountDeletionToken,
 		authority:     authority, model: cfg.TranslationModel, fingerprint: cfg.TranslationFingerprint, slots: make(chan struct{}, 2)}, nil
@@ -134,7 +153,7 @@ func (ep episode) sourceKey() string {
 	return ep.platform + ":" + ep.novel + ":" + ep.id
 }
 
-// cachedSource は現在ポインターと不変リビジョンを一つの読み取りで取得する。
+// cachedSource は原文の現在ポインターと対応版を同じクエリで照合し、原文 JSON と取得時刻を読み取る。行がない場合の判定は呼び出し側に任せる。
 func (n *nativeNovel) cachedSource(ctx context.Context, ep episode) (nativeSource, int64, error) {
 	var source nativeSource
 	var value []byte
@@ -142,6 +161,8 @@ func (n *nativeNovel) cachedSource(ctx context.Context, ep episode) (nativeSourc
 	err := n.db.QueryRowContext(ctx, `SELECT c.source_json,c.fetched_at
 		FROM novel_go_source_current c JOIN novel_go_source_revision r
 		ON r.source_key=c.source_key AND r.revision=c.revision WHERE c.source_key=?`, ep.sourceKey()).Scan(&value, &fetched)
+
+	// 現在行と対応リビジョンを取得できた場合だけ JSON をデコードする。
 	if err == nil {
 		err = json.Unmarshal(value, &source)
 	}
@@ -203,12 +224,15 @@ func (n *nativeNovel) sourceFor(ctx context.Context, ep episode) (nativeSource, 
 	return source, err
 }
 
-// validNativeSource は ID、並び、長さとフリガナ範囲を検証し、保存形式を正規化する。
+// validNativeSource は原文の版、段落・区間の順序、長さと UTF-16 ルビ範囲を検証する。未設定のルビ配列は保存用の空配列に変える。
 func validNativeSource(source *nativeSource) bool {
-	if !sourceRevision.MatchString(source.Revision) || (source.Segmentation != springLegacySegmentation && source.Segmentation != springQuoteSegmentation) ||
+	if !sourceRevision.MatchString(source.Revision) ||
+		(source.Segmentation != springLegacySegmentation && source.Segmentation != springQuoteSegmentation) ||
 		len(source.Segments) == 0 || len(source.Segments) > 3000 || len(source.Title) > 8000 {
 		return false
 	}
+
+	// 共通の版と件数を先に確定し、その範囲で区間の順序、識別子、文字量を累積確認する。
 	ids := make(map[string]bool, len(source.Segments))
 	total := 0
 	for order := range source.Segments {
@@ -223,6 +247,8 @@ func validNativeSource(source *nativeSource) bool {
 		if total > 100_000 || len(segment.Plain) > 36_000 || len(segment.Raw) > 72_000 {
 			return false
 		}
+
+		// 空のルビ配列も保存形式にそろえた後、UTF-16 の位置が実際の本文を指すか確認する。
 		if segment.Ruby == nil {
 			segment.Ruby = []nativeRuby{}
 		}
@@ -233,13 +259,15 @@ func validNativeSource(source *nativeSource) bool {
 	return true
 }
 
-// springSourceIdentity は Java と同じフレーミングで原文と Ruby を照合し、回 ID を発行元任せにしない。
+// springSourceIdentity は区間から連続する段落を再構成し、Java 互換の原文リビジョンと照合する。事前に構造とリビジョン形式を検証した原文を受け取る。
 func springSourceIdentity(ep episode, source nativeSource) bool {
 	type paragraph struct {
 		pieces []string
 		units  int
 		ruby   []nativeRuby
 	}
+
+	// 区間を元の段落に順番どおり追加する。飛び越した段落や不一致の区間 ID は採用しない。
 	var paragraphs []paragraph
 	for _, item := range source.Segments {
 		index := item.ParagraphIndex
@@ -258,6 +286,8 @@ func springSourceIdentity(ep episode, source nativeSource) bool {
 		}
 		current.pieces = append(current.pieces, item.Plain)
 		current.units += chars
+
+		// ルビの位置を区間内から段落内の位置に戻してから、段落全体のリビジョンを照合する。
 		for _, ruby := range item.Ruby {
 			current.ruby = append(current.ruby, nativeRuby{Start: item.Start + ruby.Start, End: item.Start + ruby.End,
 				Text: ruby.Text, Reading: ruby.Reading})
@@ -270,7 +300,7 @@ func springSourceIdentity(ep episode, source nativeSource) bool {
 	return springSourceRevision(ep, source.Segmentation, normalized) == source.Revision
 }
 
-// catalogFor は既存カタログ DTO を Go の DB に保存し、同じページ・言語にだけ再利用する。
+// catalogFor はパスと正規化したクエリをキーに、同じカタログの JSON を再利用する。期限切れまたは未取得の場合は再取得し、DB の障害も呼び出し元へ返す。
 func (n *nativeNovel) catalogFor(ctx context.Context, route string, query url.Values) (json.RawMessage, error) {
 	key := route + "?" + query.Encode()
 	var body []byte
@@ -283,6 +313,8 @@ func (n *nativeNovel) catalogFor(ctx context.Context, route string, query url.Va
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
+
+	// ミスまたは期限切れで取得を始める時刻を控える。後から完了した古い取得が新しい行を戻さないようにする。
 	requested := time.Now().UnixMilli()
 	data, err := n.source.catalog(ctx, route, query)
 	if err != nil {
@@ -294,11 +326,13 @@ func (n *nativeNovel) catalogFor(ctx context.Context, route string, query url.Va
 	return data, err
 }
 
-// translationTarget は旧リーダーの省略時 ko と明示された en/ko を扱う。
+// translationTarget は省略時は ko を返す。明示値は空白・大小文字の正規化後に ko と en のみを受理し、空値を含む他の値は 400 として返す。
 func translationTarget(value string, present bool) (string, error) {
 	if !present {
 		return "ko", nil
 	}
+
+	// 省略と明示値の検証を分ける。指定された空文字も言語エラーとして扱う。
 	target := strings.ToLower(strings.TrimSpace(value))
 	if target != "ko" && target != "en" {
 		return "", &failure{400, "TRANSLATION_TARGET_LANGUAGE_INVALID", false}
@@ -338,7 +372,7 @@ func storySpace(r rune) bool {
 	return r >= 0x09 && r <= 0x0d || r >= 0x2000 && r <= 0x200a
 }
 
-// nativeSnapshot は Spring ReaderSnapshot の JSON 項目と進捗を作る。
+// nativeSnapshot は原文と任意のジョブ状態から、Java ReaderSnapshot と互換な区間・進捗・ページ送りを組み立てる。未実行の回は原文準備済みとして返す。
 func nativeSnapshot(ep episode, source nativeSource, job *nativeJob, glossary, target string) map[string]any {
 	segments := make([]map[string]any, 0, len(source.Segments))
 	var state = "SOURCE_READY"
@@ -349,6 +383,8 @@ func nativeSnapshot(ep episode, source nativeSource, job *nativeJob, glossary, t
 	if job != nil {
 		id, state, event, initial = job.ID, job.State, job.Event, job.State
 	}
+
+	// 原文順にジョブの結果とエラーを重ねる。翻訳対象外の空白区間は成功として数える。
 	for _, item := range source.Segments {
 		size := storyLength(item.Plain)
 		total += size
@@ -366,6 +402,8 @@ func nativeSnapshot(ep episode, source nativeSource, job *nativeJob, glossary, t
 				failureCode, status = code, "FAILED"
 			}
 		}
+
+		// 完了量と先頭から続けて読める量を別々に計算する。未完了または失敗を越えた量は先頭分へ足さない。
 		if status == "SUCCEEDED" {
 			done++
 			finished += size
@@ -388,6 +426,8 @@ func nativeSnapshot(ep episode, source nativeSource, job *nativeJob, glossary, t
 			"status": status, "errorCode": failureCode, "rubyTokens": item.Ruby, "translatedText": translated,
 		})
 	}
+
+	// 区間から進捗を確定してから、既存クライアント用のタイトルとページ送りを返す。
 	title := source.DisplayTitle
 	if title == "" {
 		title = source.Title

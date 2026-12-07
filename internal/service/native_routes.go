@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"translacat/novel/internal/narration"
 
 	"github.com/gin-gonic/gin"
 )
@@ -16,6 +17,7 @@ type nativeRoute func(*gin.Context, episode, int64) (any, error)
 
 // registerNativeRoutes は Jetty/Core を必要としない唯一の署名境界で旧パスとアダプター用パスを登録する。
 func (n *nativeNovel) registerNativeRoutes(routes *gin.Engine) {
+	// Core の退会経路は専用資格を持つときだけ登録し、読者用 JWT を処理するルートグループには入れない。
 	if n.deletionToken != "" {
 		routes.PUT("/internal/v1/novel/account-deletions/:actor/:operation", n.deleteAccountRoute)
 	}
@@ -28,6 +30,7 @@ func (n *nativeNovel) registerNativeRoutes(routes *gin.Engine) {
 		group.GET("/:platform/search/novels", n.catalogRoute(public, "search"))
 		n.registerNovelCatalog(group, public)
 
+		// 共通ミドルウェアで確定した actor を引き継ぎ、読者と管理者向け音声操作を既存の接頭辞へ登録する。
 		reader := group.Group("/:platform/:novel/episodes/:episode")
 		reader.GET("/reader", nativeReply(public, n.readRoute))
 		reader.POST("/translations", nativeReply(public, n.startRoute))
@@ -54,6 +57,7 @@ func (n *nativeNovel) nativeAuthority(public bool) gin.HandlerFunc {
 			nativeRouteResult(c, public, nil, denied)
 			return
 		}
+		// 認証に成功した場合だけ actor をコンテキストへ入れる。拒否経路では後続ハンドラーを実行しない。
 		c.Set(glossaryActorKey, actor)
 		c.Next()
 	}
@@ -72,6 +76,7 @@ func nativeReply(public bool, handle nativeRoute) gin.HandlerFunc {
 			nativeRouteResult(c, public, nil, &failure{400, "EPISODE_ID_INVALID", false})
 			return
 		}
+		// 媒体と回の正規化が済んでから処理を呼ぶ。応答形状と公開エラーの出力は同じ関数に任せる。
 		result, err := handle(c, ep, c.GetInt64(glossaryActorKey))
 		nativeRouteResult(c, public, result, err)
 	}
@@ -82,6 +87,7 @@ func nativeRouteResult(c *gin.Context, public bool, body any, err error) {
 	if c.Request.Context().Err() != nil {
 		return
 	}
+	// 既に切断された接続には書かず、呼び出し側に公開できるエラーだけを既存の応答へ変換する。
 	var problem *failure
 	switch {
 	case errors.As(err, &problem):
@@ -110,6 +116,7 @@ func writeNativeProblem(c *gin.Context, public bool, status int, code string, re
 
 // bindNative は chunked を含む要求を制限し、旧契約の構造で読み取る。
 func bindNative(c *gin.Context, dst any, limit int64) error {
+	// 厳密な JSON バインドより先に本文へ上限を付け、長さの申告がない要求も過大な本文として扱えるようにする。
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
 	if err := c.ShouldBindWith(dst, strictPreparationBinding{}); err != nil {
 		var tooLarge *http.MaxBytesError
@@ -135,9 +142,11 @@ func bodyTarget(target *string) (string, error) {
 	return translationTarget(*target, true)
 }
 
-// catalogRoute は平台、作品、ページ、言語を正規化し、利用者のセッションを源泉へ送らない。
+// catalogRoute は媒体と画面種別を受け取り、カタログへ渡すパス・ページ・翻訳先を組み立てる。
+// 不正な媒体や項目は公開・内部それぞれの契約で返し、接続先へ利用者のセッションを渡さない。
 func (n *nativeNovel) catalogRoute(public bool, kind string) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		// 別名を先に正規化して、許可した媒体の名前だけを下流のパスへ渡す。
 		platform := strings.ToLower(c.Param("platform"))
 		if platform == "syosetu" {
 			platform = "syosyetu"
@@ -146,6 +155,8 @@ func (n *nativeNovel) catalogRoute(public bool, kind string) gin.HandlerFunc {
 			nativeRouteResult(c, public, nil, &failure{422, "PLATFORM_NOT_SUPPORTED", false})
 			return
 		}
+
+		// ジャンル一覧以外は翻訳先とページを検証する。ページは指定がない場合だけ 1 を使う。
 		route := "/" + platform + "/genres"
 		query := url.Values{}
 		if kind != "genre" {
@@ -165,6 +176,8 @@ func (n *nativeNovel) catalogRoute(public bool, kind string) gin.HandlerFunc {
 			query.Set("page", strconv.Itoa(page))
 			query.Set("targetLanguage", target)
 		}
+
+		// 閲覧種別に必要な項目だけを検証し、下流が受け付けるカタログのパスを選ぶ。
 		switch kind {
 		case "work":
 			first := "short"
@@ -193,22 +206,28 @@ func (n *nativeNovel) catalogRoute(public bool, kind string) gin.HandlerFunc {
 			query.Set("keyword", keyword)
 			route = "/" + platform + "/search/novels"
 		}
+
+		// 入力を確定した後で問い合わせる。クライアントの切断や期限を下流にも伝える。
 		result, err := n.catalogFor(c.Request.Context(), route, query)
 		nativeRouteResult(c, public, result, err)
 	}
 }
 
-// readRoute は既存の reader スナップショットを返す。
+// readRoute はクエリの翻訳先を検証し、照合済み利用者と対象回の reader スナップショットを返す。
 func (n *nativeNovel) readRoute(c *gin.Context, ep episode, actor int64) (any, error) {
 	target, err := routeTarget(c)
 	if err != nil {
 		return nil, err
 	}
+
+	// 翻訳先を確定してから、その言語のスナップショットを照会する。
 	return n.reader(c.Request.Context(), ep, actor, target)
 }
 
-// startRoute は旧コマンドと同じ revision と冪等キーで非同期処理を開始する。
+// startRoute は既存コマンドの revision と冪等キーを使い、対象回・利用者・言語の非同期翻訳を開始する。
+// 区間を個別指定する入力は開始の契約から外れるため 400 として返す。
 func (n *nativeNovel) startRoute(c *gin.Context, ep episode, actor int64) (any, error) {
+	// 本文サイズと JSON を確認してから、新規開始で扱えない区間指定を拒否する。
 	var in nativeTranslationCommand
 	if err := bindNative(c, &in, 350000); err != nil {
 		return nil, err
@@ -220,6 +239,8 @@ func (n *nativeNovel) startRoute(c *gin.Context, ep episode, actor int64) (any, 
 	if err != nil {
 		return nil, err
 	}
+
+	// 翻訳先も確定した時点で、照合済み利用者のコマンドを業務処理へ渡す。
 	return n.startTranslation(c.Request.Context(), ep, actor, target, in)
 }
 
@@ -233,13 +254,17 @@ func (n *nativeNovel) cancelRoute(c *gin.Context, ep episode, actor int64) (any,
 	return n.cancelTranslation(c.Request.Context(), ep, actor, c.Param("job"))
 }
 
-// repairRoute は現在のリビジョンに属する失敗区間だけを再試行する。
+// repairRoute は認証済み利用者が所有する対象回のジョブで、現在版に属する失敗区間だけを再試行する。
+// 原文または辞書の版が一致しない場合は 409、指定した失敗区間がなければ 404 を返す。
 func (n *nativeNovel) repairRoute(c *gin.Context, ep episode, actor int64) (any, error) {
 	ctx := c.Request.Context()
+	// コマンドを解釈する前に所有者と回を照合し、対象の操作が許されているか確かめる。
 	job, err := n.ownedJob(ctx, ep, actor, c.Param("job"))
 	if err != nil {
 		return nil, err
 	}
+
+	// 失敗履歴を再利用するため、同じ原文の版と処理対象として記録された区間を要求する。
 	var in nativeTranslationCommand
 	if err = bindNative(c, &in, 350000); err != nil {
 		return nil, err
@@ -250,6 +275,8 @@ func (n *nativeNovel) repairRoute(c *gin.Context, ep episode, actor int64) (any,
 	if in.Segment != "" && job.Errors[in.Segment] == "" {
 		return nil, &failure{404, "SEGMENT_NOT_FOUND", false}
 	}
+
+	// 既存ジョブの言語で辞書を読み、再試行が当時と同じ用語設定で行えるか確認する。
 	glossary, err := n.readGlossary(ctx, ep, actor, job.Target)
 	if err != nil {
 		return nil, err
@@ -257,21 +284,26 @@ func (n *nativeNovel) repairRoute(c *gin.Context, ep episode, actor int64) (any,
 	if glossary.Version != job.GlossaryVersion {
 		return nil, &failure{409, "GLOSSARY_VERSION_CHANGED", false}
 	}
+
+	// すべての前提が一致してから再試行モードを設定する。翻訳先は既存ジョブから引き継ぐ。
 	in.RetryFailed = true
 	return n.startTranslation(ctx, ep, actor, job.Target, in)
 }
 
-// glossaryReadRoute は言語と利用者で分離された辞書を返す。
+// glossaryReadRoute は翻訳先を検証してから、対象回・利用者・言語の組み合わせに対応する辞書を返す。
 func (n *nativeNovel) glossaryReadRoute(c *gin.Context, ep episode, actor int64) (any, error) {
 	target, err := routeTarget(c)
 	if err != nil {
 		return nil, err
 	}
+
+	// 利用者と翻訳先を一緒に渡して他の辞書の設定を混ぜない。
 	return n.readGlossary(c.Request.Context(), ep, actor, target)
 }
 
-// glossaryWriteRoute は expectedVersion の比較結果を既存ルートに返す。
+// glossaryWriteRoute は対象回・利用者・言語の辞書に用語を保存し、expectedVersion と保存済み版の比較結果を返す。
 func (n *nativeNovel) glossaryWriteRoute(c *gin.Context, ep episode, actor int64) (any, error) {
+	// JSON フィールドと本文上限は従来の API 契約に従う。
 	var in struct {
 		Expected string            `json:"expectedVersion"`
 		Terms    map[string]string `json:"terms"`
@@ -284,11 +316,14 @@ func (n *nativeNovel) glossaryWriteRoute(c *gin.Context, ep episode, actor int64
 	if err != nil {
 		return nil, err
 	}
+
+	// 用語と期待版を同時に渡すことで、保存側が同じ更新の中で競合を判定できる。
 	return n.saveGlossary(c.Request.Context(), ep, actor, target, in.Expected, in.Terms)
 }
 
 // audioRoute は選択済み音声と現在の先読み量を検証し、その一片の取得・生成だけを要求する。
 func (n *nativeNovel) audioRoute(c *gin.Context, ep episode, actor int64) (any, error) {
+	// JSON と翻訳先を確認し、省略時の音声と再生区間の範囲を確定する。
 	var in nativePlayback
 	if err := bindNative(c, &in, 350000); err != nil {
 		return nil, err
@@ -305,8 +340,10 @@ func (n *nativeNovel) audioRoute(c *gin.Context, ep episode, actor int64) (any, 
 		(in.AfterSegment != "" && (!routeID.MatchString(in.AfterSegment) || !nativeVoice(in.Voice))) {
 		return nil, &failure{400, "NOVEL_REQUEST_INVALID", false}
 	}
+
+	// 共有対応の音声だけ先に検索する。未準備以外の障害を個人音声で覆い隠さない。
 	ctx := c.Request.Context()
-	if nativeVoice(in.Voice) {
+	if narration.SharedVoice(in.Voice) {
 		result, err := n.playback(ctx, c.Request.Header, ep, in)
 		var problem *failure
 		if n.preparer != nil || !errors.As(err, &problem) || problem.code != "NOVEL_QWEN_AUDIO_NOT_PREPARED" {
@@ -328,12 +365,15 @@ func (n *nativeNovel) planRoute(c *gin.Context, ep episode, actor int64) (any, e
 	}
 }
 
-// uploadRoute は既存の base64 形式を受け入れ、ストレージ照合前に公開しない。
+// uploadRoute は上限付きの既存 base64 JSON を読み取り、個人 WAV または共有音声の保存処理へ渡す。
+// 保存と公開は別の操作であり、このルートは公開処理を行わない。
 func (n *nativeNovel) uploadRoute(c *gin.Context, ep episode, actor int64) (any, error) {
 	var in nativeUpload
 	if err := bindNative(c, &in, 6_750_000); err != nil {
 		return nil, err
 	}
+
+	// 本文を読んだ後で形式を選ぶ。形式が省略された既存クライアントは個人 WAV を使う。
 	if in.ContentType == "" || in.ContentType == "audio/wav" {
 		return n.uploadPrivateWAV(c.Request.Context(), ep, actor, in)
 	}

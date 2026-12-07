@@ -10,16 +10,13 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"translacat/novel/internal/translation"
 
 	"github.com/gin-gonic/gin"
 )
 
-// Glossary は Spring の言語別辞書応答と同じキーを持つ。
-type Glossary struct {
-	Version string            `json:"version"`
-	Terms   map[string]string `json:"terms"`
-	Target  string            `json:"targetLanguage"`
-}
+// Glossary は旧ルートでも使う互換応答。
+type Glossary = translation.Glossary
 
 // GlossaryReader は Novel が所有するスキーマに限定した、利用者・作品・対象言語による辞書読み取りポート。
 type GlossaryReader interface {
@@ -33,6 +30,7 @@ type SQLGlossary struct{ DB *sql.DB }
 func (s SQLGlossary) ReadGlossary(ctx context.Context, workKey string, actor int64, target string) (Glossary, error) {
 	out := Glossary{Version: "empty-v1", Terms: map[string]string{}, Target: target}
 	var terms []byte
+	// 版と語句を同じ行から読み、別々の更新時点を組み合わせない。作品・利用者・言語で検索を限定する。
 	err := s.DB.QueryRowContext(ctx, `SELECT glossary_version, terms_json FROM novel_glossary
 		WHERE work_key=? AND actor_id=? AND target_language=?`, workKey, actor, target).Scan(&out.Version, &terms)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -41,6 +39,8 @@ func (s SQLGlossary) ReadGlossary(ctx context.Context, workKey string, actor int
 	if err != nil {
 		return Glossary{}, err
 	}
+
+	// 未登録時だけ既定辞書を返す。保存済みの内容が壊れていれば空の辞書として扱わず失敗を返す。
 	if err := json.Unmarshal(terms, &out.Terms); err != nil || out.Terms == nil {
 		return Glossary{}, fmt.Errorf("invalid stored glossary")
 	}
@@ -52,11 +52,14 @@ type internalGlossary struct {
 	secret []byte
 }
 
-// newGlossary は要求の署名鍵が明示された場合にのみ、辞書の独立読み取りを有効化する。
+// newGlossary は辞書ストアを指定された場合に、デコード可能な内部署名設定から読み取りハンドラーを作る。
+// ストアが未設定なら無効を表す nil を返し、署名の設定が不正ならエラーで起動側に伝える。
 func newGlossary(store GlossaryReader, encoded string) (*internalGlossary, error) {
 	if store == nil {
 		return nil, nil
 	}
+
+	// 辞書が有効な場合だけ署名設定を検証し、後続の照合に使える長さであることを確認する。
 	secret, err := base64.StdEncoding.DecodeString(encoded)
 	if err != nil || len(secret) < 32 || len(secret) > 128 {
 		return nil, fmt.Errorf("invalid NOVEL_INTERNAL_JWT_SECRET_BASE64")
@@ -66,7 +69,8 @@ func newGlossary(store GlossaryReader, encoded string) (*internalGlossary, error
 
 const glossaryActorKey = "novel.glossary.actor"
 
-// authenticate は BE の管理者委任を検証し、その actor を次のハンドラーへ渡す。
+// authenticate は BE から渡された管理者委任を照合し、許可された actor ID を後続ハンドラーへ引き継ぐ。
+// 照合に失敗した場合はエラー応答を決め、後続ハンドラーを実行しない。
 func (g *internalGlossary) authenticate(c *gin.Context) {
 	actor, denied := gatewayActor(c.GetHeader("Authorization"), g.secret, time.Now())
 	if denied != nil {
@@ -74,6 +78,8 @@ func (g *internalGlossary) authenticate(c *gin.Context) {
 		writeProblem(c.Writer, denied.status, denied.code, denied.retryable)
 		return
 	}
+
+	// 照合が通ったときだけ、後続の辞書照会に必要な利用者 ID を設定する。
 	c.Set(glossaryActorKey, actor)
 	c.Next()
 }
@@ -81,7 +87,7 @@ func (g *internalGlossary) authenticate(c *gin.Context) {
 // serve は REST の入力を検証し、所有する SQL ポートの失敗を再試行可能とする。
 func (g *internalGlossary) serve(c *gin.Context) {
 	w, r := c.Writer, c.Request
-	// BE が渡した actor と対象言語を SQL キーとし、呼び出し元の actorId を採用しない。
+	// 作品と対応プラットフォームを検査し、有効な作品識別子でだけ辞書検索を準備する。
 	ep, valid := parseEpisode(c.Param("platform") + "/" + c.Param("novel") + "/" + c.Param("episode"))
 	if !valid {
 		code, status := "EPISODE_ID_INVALID", http.StatusBadRequest
@@ -92,6 +98,8 @@ func (g *internalGlossary) serve(c *gin.Context) {
 		writeProblem(w, status, code, false)
 		return
 	}
+
+	// 省略時は旧クライアントと同じ韓国語を選ぶ。明示された場合は対応言語だけを許可する。
 	target := "ko"
 	if r.URL.Query().Has("targetLanguage") {
 		target = strings.ToLower(strings.TrimSpace(r.URL.Query().Get("targetLanguage")))
@@ -101,9 +109,12 @@ func (g *internalGlossary) serve(c *gin.Context) {
 		return
 	}
 
+	// 認証ミドルウェアの actor を検索に使い、クライアントの切断と DB の待ち時間の上限を引き継ぐ。
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 	defer cancel()
 	result, err := g.store.ReadGlossary(ctx, ep.platform+":"+ep.novel, c.GetInt64(glossaryActorKey), target)
+
+	// 呼び出し元が終了していれば応答しない。内部の待ち時間超過とその他の障害は公開コードを分ける。
 	if r.Context().Err() != nil {
 		return
 	}

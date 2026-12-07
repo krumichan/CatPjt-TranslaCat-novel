@@ -10,6 +10,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"translacat/novel/internal/catalog"
+	"translacat/novel/internal/identifier"
+	"translacat/novel/internal/narration"
 )
 
 type novelWAVProfile struct {
@@ -20,9 +23,10 @@ type novelWAVProfile struct {
 	policy   string
 }
 
-// wavProfile は Spring の voice・model・policy の組を使い、魚音声の版を依存先から取得する。
+// wavProfile は指定の音声と再生言語に対応するモデルとキャッシュ用ポリシーを返す。
+// 準備済み Qwen は固定値を使い、他の音声は依存先の応答から確定する。未対応の組や不正な応答はエラーを返す。
 func (n *nativeNovel) wavProfile(ctx context.Context, voice, language string) (novelWAVProfile, error) {
-	if nativeVoice(voice) {
+	if narration.SharedVoice(voice) {
 		return novelWAVProfile{Voice: voice, Provider: "qwen", Model: preparedModel, policy: voice + "-v1"}, nil
 	}
 	fish := voice == "fish-audio-01" || voice == "fish-audio-02"
@@ -35,11 +39,14 @@ func (n *nativeNovel) wavProfile(ctx context.Context, voice, language string) (n
 	if n.wav == nil {
 		return novelWAVProfile{}, &failure{503, "NOVEL_DEPENDENCY_UNAVAILABLE", true}
 	}
+
+	// 依存先の音声・モデル・版を検証してからポリシーに組み込む。違うプロファイルの結果を同じキーで使わない。
 	var profile novelWAVProfile
 	if err := n.wav.call(ctx, http.MethodGet, "/v1/novel-wav/profiles/"+voice, nil, nil, &profile); err != nil {
 		return profile, err
 	}
-	if profile.Voice != voice || !nativeModelName.MatchString(profile.Model) ||
+	if profile.Voice != voice ||
+		!nativeModelName.MatchString(profile.Model) ||
 		(fish && (profile.Provider != "fish" || profile.Model != "drama-3" || !routeID.MatchString(profile.Version))) ||
 		(!fish && profile.Provider != "openai") {
 		return novelWAVProfile{}, &failure{502, "AUDIO_RESPONSE_INVALID", false}
@@ -78,6 +85,8 @@ func (n *nativeNovel) reservePrivateAsset(ctx context.Context, actor int64, id s
 	if err != nil {
 		return nativeAsset{}, err
 	}
+
+	// 利用者と対象行を順に確かめる。他の試行で READY になった行や有効な書き込みを上書きしない。
 	asset, err := nativeAssetFrom(tx.QueryRowContext(ctx, "SELECT "+nativeAssetColumns+
 		" FROM novel_go_private_asset WHERE identity_hash=? AND actor_id=? FOR UPDATE", id, actor))
 	if err != nil {
@@ -89,6 +98,8 @@ func (n *nativeNovel) reservePrivateAsset(ctx context.Context, actor int64, id s
 	if asset.State == "UPLOADING" && asset.Lease > time.Now().UnixMilli() {
 		return nativeAsset{}, &failure{503, "NOVEL_AUDIO_PREPARATION_BUSY", true}
 	}
+
+	// 次の試行には専用オブジェクトキーを付ける。書き込みが途中で止まっても、台帳から削除対象を探せる。
 	asset.Attempts++
 	asset.Key = "novel/audio/v1/" + id + "/" + strconv.Itoa(asset.Attempts) + ".wav"
 	asset.Lease = time.Now().Add(nativeAudioLease).UnixMilli()
@@ -116,6 +127,8 @@ func (n *nativeNovel) storePrivateWAV(ctx context.Context, actor int64, id strin
 	if err = requireNovelActor(ctx, tx, actor); err != nil {
 		return err
 	}
+
+	// 利用者をロックした状態で試行番号と残り時間を確認し、予定する書き込みに足りるリースだけを使う。
 	var owned string
 	err = tx.QueryRowContext(ctx, `SELECT object_key FROM novel_go_private_asset WHERE identity_hash=? AND actor_id=?
 		AND state='UPLOADING' AND attempts=? AND lease_until>? FOR UPDATE`, id, actor, asset.Attempts,
@@ -126,6 +139,8 @@ func (n *nativeNovel) storePrivateWAV(ctx context.Context, actor int64, id strin
 	if err != nil {
 		return err
 	}
+
+	// リース内の期限を外部書き込みと読み戻しに適用する。保存された内容が一致するまで DB の状態は確定しない。
 	writeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	if err = n.objects.Put(writeCtx, owned, data); err != nil {
@@ -136,6 +151,8 @@ func (n *nativeNovel) storePrivateWAV(ctx context.Context, actor int64, id strin
 	if err != nil || len(received) != len(data) || hash(string(received)) != checksum {
 		return &failure{502, "AUDIO_OBJECT_INVALID", true}
 	}
+
+	// 読み戻しが通ったら資産を READY にし、同じ取引で未確定書き込みの削除待ち時刻を解除する。
 	_, err = tx.ExecContext(ctx, `UPDATE novel_go_private_asset SET state='READY',lease_until=0,checksum_sha256=?,
 		byte_size=?,duration_seconds=? WHERE identity_hash=?`, checksum, len(data), duration, id)
 	if err != nil {
@@ -148,7 +165,8 @@ func (n *nativeNovel) storePrivateWAV(ctx context.Context, actor int64, id strin
 	return tx.Commit()
 }
 
-// obtainPrivateWAV は READY を先に検証し、欠損した場合だけ一つの試行を取得する。
+// obtainPrivateWAV は利用者の音声、秒数、キャッシュの扱いを返す。
+// 有効な READY が無い場合は必要に応じて別試行を待つか作る。create が nil のときは合成しない。
 func (n *nativeNovel) obtainPrivateWAV(ctx context.Context, actor int64, id string, create func() ([]byte, float64, error)) ([]byte, float64, string, error) {
 	for pass := 0; pass < 2; pass++ {
 		asset, err := n.privateAsset(ctx, actor, id)
@@ -166,6 +184,8 @@ func (n *nativeNovel) obtainPrivateWAV(ctx context.Context, actor int64, id stri
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return nil, 0, "", err
 		}
+
+		// 使えるキャッシュが無いことを確かめてから試行を確保する。待機中の書き込みは新しく起動しない。
 		if create == nil {
 			return nil, 0, "", &failure{409, "NOVEL_QWEN_AUDIO_NOT_PREPARED", false}
 		}
@@ -180,6 +200,8 @@ func (n *nativeNovel) obtainPrivateWAV(ctx context.Context, actor int64, id stri
 		if asset.State == "READY" {
 			continue
 		}
+
+		// 排他的な試行が未準備のときだけデータを作る。供給元で失敗した場合はオブジェクトを書き込まない。
 		data, duration, err := create()
 		if err != nil {
 			// provider 失敗時はまだ PUT していない。本試行の終了だけを記録する。
@@ -203,6 +225,8 @@ func (n *nativeNovel) waitPrivateWAV(ctx context.Context, actor int64, id string
 	default:
 		return nil, 0, "", &failure{429, "AUDIO_QUEUE_FULL", true}
 	}
+
+	// 待機枠を得た呼び出しだけで永続状態を監視する。要求が中断されたら枠と ticker を解放する。
 	deadline, cancel := context.WithTimeout(ctx, 31*time.Second)
 	defer cancel()
 	ticker := time.NewTicker(120 * time.Millisecond)
@@ -219,6 +243,8 @@ func (n *nativeNovel) waitPrivateWAV(ctx context.Context, actor int64, id string
 			if row.State != "READY" {
 				continue
 			}
+
+			// READY が見えた後に内容を確かめる。状態行だけでは再生データが完全に保存されたとは判断しない。
 			data, err := n.objects.Get(deadline, row.Key)
 			if err != nil || len(data) != row.Bytes || hash(string(data)) != row.Checksum {
 				return nil, 0, "", &failure{502, "AUDIO_OBJECT_INVALID", true}
@@ -237,6 +263,8 @@ func (n *nativeNovel) privateWAVText(ctx context.Context, ep episode, actor int6
 	if source.Revision != in.Revision {
 		return nil, nil, &failure{409, "SOURCE_REVISION_CHANGED", false}
 	}
+
+	// 同じ版の区間に限定し、日本語なら原文、それ以外は要求言語と現在の辞書に合う翻訳を使う。
 	for _, seg := range source.Segments {
 		if seg.ID != in.Segment {
 			continue
@@ -266,10 +294,10 @@ func (n *nativeNovel) privateWAVText(ctx context.Context, ep episode, actor int6
 
 // novelSpeechParts は Java の空文と 12000 UTF-16 上限を音声分割に適用する。
 func novelSpeechParts(text string) ([]string, any, error) {
-	if storyLength(text) == 0 || catalogUTF16(text) > 12000 {
+	if storyLength(text) == 0 || catalog.UTF16Length(text) > 12000 {
 		return nil, nil, &failure{422, "AUDIO_TEXT_INVALID", false}
 	}
-	return speechChunks(text), nil, nil
+	return narration.SpeechChunks(text), nil, nil
 }
 
 // linkPrivateWAV は削除後の公開を防ぎ、元の回・区間・翻訳 cache key を資産に結び付ける。
@@ -282,6 +310,8 @@ func (n *nativeNovel) linkPrivateWAV(ctx context.Context, ep episode, actor int6
 	if err = requireNovelActor(ctx, tx, actor); err != nil {
 		return err
 	}
+
+	// アカウント削除の確認後、どの版、区間、言語、分割番号の音声かを同じ取引で関連付ける。
 	_, err = tx.ExecContext(ctx, `INSERT INTO novel_go_private_link(source_key,revision,actor_id,segment_id,language,
 		part_index,identity_hash,translation_key) VALUES(?,?,?,?,?,?,?,?)
 		ON DUPLICATE KEY UPDATE identity_hash=?,translation_key=?`, ep.sourceKey(), in.Revision,
@@ -305,12 +335,14 @@ func (n *nativeNovel) renderPrivateWAV(ctx context.Context, ep episode, actor in
 	if err != nil {
 		return nil, err
 	}
+
+	// 分割本文と音声条件を確定してから個人キーを求め、合成が必要なプロファイルだけ作成関数を用意する。
 	text := parts[in.Index]
 	id := privateWAVID(ep, actor, in.Language, in.Index, hash(text), profile)
 	var create func() ([]byte, float64, error)
-	trace := jobID()
+	trace := identifier.NewID()
 	start := time.Now()
-	if !nativeVoice(in.Voice) {
+	if !narration.SharedVoice(in.Voice) {
 		create = func() ([]byte, float64, error) {
 			select {
 			case n.wavSlots <- struct{}{}:
@@ -333,6 +365,8 @@ func (n *nativeNovel) renderPrivateWAV(ctx context.Context, ep episode, actor in
 			return output.Data, duration, nil
 		}
 	}
+
+	// ファイルの取得だけでは配信を完了せず、削除を確認する関連付けが成功した後に応答を作る。
 	data, duration, disposition, err := n.obtainPrivateWAV(ctx, actor, id, create)
 	if err != nil {
 		return nil, err
@@ -349,13 +383,15 @@ func (n *nativeNovel) renderPrivateWAV(ctx context.Context, ep episode, actor in
 
 // privateWAVPlan は未指定または WAV 指定時に従来の actor 用アップロード計画を返す。
 func (n *nativeNovel) privateWAVPlan(ctx context.Context, ep episode, actor int64, voice string) (plan, error) {
-	if !nativeVoice(voice) {
+	if !narration.SharedVoice(voice) {
 		return plan{}, &failure{400, "NOVEL_AUDIO_VOICE_INVALID", false}
 	}
 	source, err := n.sourceFor(ctx, ep)
 	if err != nil {
 		return plan{}, err
 	}
+
+	// 原文の分割を共有計画と揃えた後、キーと READY は利用者ごとの保存領域から決める。
 	profile, _ := n.wavProfile(ctx, voice, "ja")
 	items := nativeParts(ep, source, voice)
 	for i := range items {
@@ -372,7 +408,7 @@ func (n *nativeNovel) privateWAVPlan(ctx context.Context, ep episode, actor int6
 
 // uploadPrivateWAV は現在の区間に一致する Qwen PCM だけを個人キーへ保存する。
 func (n *nativeNovel) uploadPrivateWAV(ctx context.Context, ep episode, actor int64, in nativeUpload) (map[string]string, error) {
-	if !nativeVoice(in.Voice) {
+	if !narration.SharedVoice(in.Voice) {
 		return nil, &failure{400, "NOVEL_AUDIO_VOICE_INVALID", false}
 	}
 	play := nativePlayback{Revision: in.Revision, Segment: in.Segment, Index: in.Index, Language: "ja", Voice: in.Voice}
@@ -386,6 +422,8 @@ func (n *nativeNovel) uploadPrivateWAV(ctx context.Context, ep episode, actor in
 	if hash(parts[in.Index]) != in.TextSHA {
 		return nil, &failure{409, "AUDIO_PREPARATION_TEXT_CHANGED", false}
 	}
+
+	// 版、区間、本文が揃ってから個人キーを確定する。新規書き込みに限って入力の PCM を検証する。
 	profile, _ := n.wavProfile(ctx, in.Voice, "ja")
 	id := privateWAVID(ep, actor, "ja", in.Index, in.TextSHA, profile)
 	_, _, disposition, err := n.obtainPrivateWAV(ctx, actor, id, func() ([]byte, float64, error) {
@@ -410,6 +448,8 @@ func novelWAVDuration(data []byte, prepared bool) (float64, bool) {
 		uint64(binary.LittleEndian.Uint32(data[4:8]))+8 != uint64(len(data)) {
 		return 0, false
 	}
+
+	// RIFF 全体の長さを確認してからチャンクを走査し、奇数長のパディングも含めて範囲内に収まるか調べる。
 	var rate, byteRate, block, audioBytes uint32
 	for offset := 12; offset+8 <= len(data); {
 		length := int(binary.LittleEndian.Uint32(data[offset+4 : offset+8]))
@@ -437,7 +477,11 @@ func novelWAVDuration(data []byte, prepared bool) (float64, bool) {
 		}
 		offset += 8 + length + length%2
 	}
-	if rate == 0 || block == 0 || uint64(rate)*uint64(block) != uint64(byteRate) || audioBytes == 0 || audioBytes%block != 0 {
+
+	// fmt と data が揃い、データ全体が PCM フレームで割り切れる場合だけ秒数を計算する。
+	if rate == 0 || block == 0 ||
+		uint64(rate)*uint64(block) != uint64(byteRate) ||
+		audioBytes == 0 || audioBytes%block != 0 {
 		return 0, false
 	}
 	return float64(audioBytes) / float64(byteRate), true
