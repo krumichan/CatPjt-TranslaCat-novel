@@ -3,7 +3,6 @@ package service
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"errors"
 	"net/http"
 	"os"
@@ -14,18 +13,7 @@ import (
 	"translacat/novel/internal/narration"
 )
 
-const nativeAudioLease = 60 * time.Second
-
-// nativeAsset は資産の状態と、特定の保存試行で確認したオブジェクトの属性を保持する。
-type nativeAsset struct {
-	State    string
-	Attempts int
-	Lease    int64
-	Key      string
-	Checksum string
-	Bytes    int
-	Duration float64
-}
+type nativeAsset = narration.Asset
 
 // nativeUpload は現在の原文の区間と照合する音声入力。Data は要求から復号したバイト列を持つ。
 type nativeUpload struct {
@@ -70,22 +58,6 @@ func nativeParts(ep episode, source nativeSource, voice string) []part {
 	return parts
 }
 
-// nativeAssetFrom は音声行の状態・リース・保存された検証情報を読み出す。
-// 列の並びは呼び出し元の照会と対応する。該当なしや列の読み取り失敗は sql.Row のエラーを返す。
-func nativeAssetFrom(row *sql.Row) (nativeAsset, error) {
-	var out nativeAsset
-	err := row.Scan(&out.State, &out.Attempts, &out.Lease, &out.Key, &out.Checksum, &out.Bytes, &out.Duration)
-	return out, err
-}
-
-const nativeAssetColumns = "state,attempts,lease_until,object_key,checksum_sha256,byte_size,duration_seconds"
-
-// asset は指定された同一 identity に対応する永続予約を返す。
-func (n *nativeNovel) asset(ctx context.Context, key string) (nativeAsset, error) {
-	return nativeAssetFrom(n.db.QueryRowContext(ctx, "SELECT "+nativeAssetColumns+
-		" FROM novel_go_audio_asset WHERE identity_hash=?", key))
-}
-
 // plan は BE 用 JWT を現在時刻で検証した後、Go 所有の原文と音声計画を返す。
 func (n *nativeNovel) plan(ctx context.Context, auth http.Header, ep episode, voice string) (plan, error) {
 	if _, denied := n.actor(ctx, auth.Get("Authorization")); denied != nil {
@@ -113,34 +85,20 @@ func (n *nativeNovel) audioPlan(ctx context.Context, ep episode, voice string) (
 	}
 
 	// 全パートが READY でも、別に管理する公開行が無ければ再生可とはしない。
-	published, err := n.published(ctx, ep, source.Revision, voice)
+	published, err := n.audioStore.Published(ctx, ep.sourceKey(), source.Revision, voice)
 	return plan{Revision: source.Revision, Parts: items, Published: published}, err
 }
 
-// markReadyParts は同じ回の既存資産を一度の問合せで照合し、元の再生順を維持する。
+// markReadyParts は既存資産の準備状態を計画に反映し、再生順を維持する。
 func (n *nativeNovel) markReadyParts(ctx context.Context, items []part) error {
-	args := make([]any, len(items))
+	identities := make([]string, len(items))
 	for i := range items {
-		args[i] = items[i].Identity
+		identities[i] = items[i].Identity
 	}
 
-	// 可変文字列はプレースホルダーだけで作り、識別子は SQL と別に渡す。
-	rows, err := n.db.QueryContext(ctx, `SELECT identity_hash FROM novel_go_audio_asset
-		WHERE state='READY' AND identity_hash IN (?`+strings.Repeat(",?", len(items)-1)+")", args...)
+	// 保存済み状態を一度だけ取得し、計画上の各キーに結果を反映する。
+	ready, err := n.audioStore.ReadyIdentities(ctx, identities)
 	if err != nil {
-		return err
-	}
-	defer rows.Close()
-
-	ready := make(map[string]bool, len(items))
-	for rows.Next() {
-		var identity string
-		if err := rows.Scan(&identity); err != nil {
-			return err
-		}
-		ready[identity] = true
-	}
-	if err := rows.Err(); err != nil {
 		return err
 	}
 	for i := range items {
@@ -159,44 +117,6 @@ func (n *nativeNovel) upload(ctx context.Context, auth http.Header, ep episode, 
 	// 認証が成功してから、原文と断片の識別情報を付けて共通の準備済み音声経路へ渡す。
 	_, err := n.savePrepared(ctx, ep, nativeUpload{revision, item.Segment, item.Index, voice, item.TextHash, data, preparedFormat})
 	return err
-}
-
-// reserveAudio は指定された資産を書ける試行を一件確保する。
-// READY は再利用し、他の有効な試行があれば再試行できる 503 を返す。新しいキーはコミット後に使用する。
-func (n *nativeNovel) reserveAudio(ctx context.Context, id string) (nativeAsset, error) {
-	tx, err := n.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nativeAsset{}, err
-	}
-	defer tx.Rollback()
-	_, err = tx.ExecContext(ctx, `INSERT IGNORE INTO novel_go_audio_asset(identity_hash,state,attempts,lease_until,object_key,checksum_sha256,byte_size,duration_seconds)
-		VALUES(?,'MISSING',0,0,'','',0,0)`, id)
-	if err != nil {
-		return nativeAsset{}, err
-	}
-
-	// 行を用意した後にロック付きで読み直す。同時に進んだ試行もここで確認してから次の番号を割り当てる。
-	row, err := nativeAssetFrom(tx.QueryRowContext(ctx, "SELECT "+nativeAssetColumns+" FROM novel_go_audio_asset WHERE identity_hash=? FOR UPDATE", id))
-	if err != nil {
-		return nativeAsset{}, err
-	}
-	if row.State == "READY" {
-		return row, tx.Commit()
-	}
-	if row.State == "UPLOADING" && row.Lease > time.Now().UnixMilli() {
-		return nativeAsset{}, &failure{503, "NOVEL_AUDIO_PREPARATION_BUSY", true}
-	}
-	// 既存の READY と有効なリースを除いた後、試行ごとのキーを作る。古いアップロードが同じ物理キーを上書きしない。
-	row.Attempts++
-	row.Key = "novel/audio/v1/" + id + "/" + strconv.Itoa(row.Attempts) + ".ogg"
-	row.Lease = time.Now().Add(nativeAudioLease).UnixMilli()
-	row.State = "UPLOADING"
-	_, err = tx.ExecContext(ctx, `UPDATE novel_go_audio_asset SET state=?,attempts=?,lease_until=?,object_key=?
-		WHERE identity_hash=?`, row.State, row.Attempts, row.Lease, row.Key, id)
-	if err != nil {
-		return nativeAsset{}, err
-	}
-	return row, tx.Commit()
 }
 
 // savePrepared は現在リビジョン、CRC、内容ハッシュと attempt を確認してから READY を確定する。
@@ -232,7 +152,10 @@ func (n *nativeNovel) savePrepared(ctx context.Context, ep episode, in nativeUpl
 	}
 
 	// すでに成功した同一 identity は再保存せず、永続ストアの整合性だけを確かめる。
-	asset, err := n.reserveAudio(ctx, item.Identity)
+	asset, err := n.audioStore.Reserve(ctx, item.Identity)
+	if errors.Is(err, narration.ErrAssetBusy) {
+		return nil, &failure{503, "NOVEL_AUDIO_PREPARATION_BUSY", true}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -253,19 +176,15 @@ func (n *nativeNovel) savePrepared(ctx context.Context, ep episode, in nativeUpl
 	}
 
 	// 保存中に原文が切り替わった場合や試行が交代した場合は、古いオブジェクトを READY にしない。
-	res, err := n.db.ExecContext(ctx, `UPDATE novel_go_audio_asset SET state='READY',lease_until=0,
-		checksum_sha256=?,byte_size=?,duration_seconds=? WHERE identity_hash=? AND attempts=? AND state='UPLOADING'
-		AND EXISTS(SELECT 1 FROM novel_go_source_current WHERE source_key=? AND revision=?)`,
-		hash(string(in.Data)), len(in.Data), duration, item.Identity, asset.Attempts, ep.sourceKey(), in.Revision)
-	if err != nil {
-		return nil, err
-	}
-	count, err := res.RowsAffected()
-	if err != nil {
-		return nil, err
-	}
-	if count != 1 {
+	err = n.audioStore.MarkReady(ctx, narration.PreparedAsset{
+		Identity: item.Identity, SourceKey: ep.sourceKey(), Revision: in.Revision,
+		Attempt: asset.Attempts, Checksum: hash(string(in.Data)), Bytes: len(in.Data), Duration: duration,
+	})
+	if errors.Is(err, narration.ErrRevisionChanged) {
 		return nil, &failure{409, "SOURCE_REVISION_CHANGED", false}
+	}
+	if err != nil {
+		return nil, err
 	}
 	return map[string]string{"identity": item.Identity, "cacheDisposition": "shared-prepared"}, nil
 }
@@ -278,26 +197,13 @@ func (n *nativeNovel) verifyAsset(ctx context.Context, id string, row nativeAsse
 	}
 	// 消失・破損は確認した試行の READY だけを解除する。一時的なストア障害や後続の試行には適用しない。
 	if err != nil || len(content) != row.Bytes || hash(string(content)) != row.Checksum {
-		_, writeErr := n.db.ExecContext(ctx, `UPDATE novel_go_audio_asset SET state='MISSING'
-			WHERE identity_hash=? AND attempts=? AND state='READY'`, id, row.Attempts)
+		writeErr := n.audioStore.MarkMissing(ctx, id, row.Attempts)
 		if writeErr != nil {
 			return nil, writeErr
 		}
 		return nil, &failure{409, "NOVEL_QWEN_AUDIO_NOT_PREPARED", false}
 	}
 	return content, nil
-}
-
-// published は回・改訂・音声の組に公開記録があるか調べる。
-// 記録がなければ false と nil、照会に失敗すれば false とエラーを返す。
-func (n *nativeNovel) published(ctx context.Context, ep episode, revision, voice string) (bool, error) {
-	var row int
-	err := n.db.QueryRowContext(ctx, `SELECT 1 FROM novel_go_audio_publication WHERE source_key=? AND revision=? AND voice=?`,
-		ep.sourceKey(), revision, voice).Scan(&row)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	return err == nil, err
 }
 
 // publishAudio は指定された現在版の全区間が準備済みなら、同じ音声プロファイルの公開を記録する。
@@ -320,8 +226,8 @@ func (n *nativeNovel) publishAudio(ctx context.Context, ep episode, revision, vo
 		if _, ok := checked[item.Identity]; ok {
 			continue
 		}
-		row, err := n.asset(ctx, item.Identity)
-		if errors.Is(err, sql.ErrNoRows) || err == nil && row.State != "READY" {
+		row, err := n.audioStore.Get(ctx, item.Identity)
+		if errors.Is(err, narration.ErrAssetMissing) || err == nil && row.State != "READY" {
 			return false, &failure{409, "NOVEL_QWEN_AUDIO_NOT_PREPARED", false}
 		}
 		if err != nil {
@@ -333,40 +239,16 @@ func (n *nativeNovel) publishAudio(ctx context.Context, ep episode, revision, vo
 		checked[item.Identity] = row.Attempts
 	}
 
-	// 読み取った revision をロックし、検証途中の上書きや欠損を公開フラグに反映しない。
-	tx, err := n.db.BeginTx(ctx, nil)
-	if err != nil {
-		return false, err
-	}
-	defer tx.Rollback()
-	var latest string
-	err = tx.QueryRowContext(ctx, `SELECT revision FROM novel_go_source_current WHERE source_key=? FOR UPDATE`, ep.sourceKey()).Scan(&latest)
-	if err != nil {
-		return false, err
-	}
-	if latest != revision {
+	// 検証後に変わった原文や音声を公開しないよう、DB は読み取った試行と版を再確認する。
+	published, err := n.audioStore.Publish(ctx, ep.sourceKey(), revision, voice, checked)
+	switch {
+	case errors.Is(err, narration.ErrRevisionChanged):
 		return false, &failure{409, "SOURCE_REVISION_CHANGED", false}
+	case errors.Is(err, narration.ErrAssetMissing):
+		return false, &failure{409, "NOVEL_QWEN_AUDIO_NOT_PREPARED", false}
+	default:
+		return published, err
 	}
-
-	// 原文の版をロックした後、読み戻したときと同じ試行が READY か確認してから公開行を挿入する。
-	for id, attempt := range checked {
-		var state string
-		err = tx.QueryRowContext(ctx, `SELECT state FROM novel_go_audio_asset WHERE identity_hash=? AND attempts=?`, id, attempt).Scan(&state)
-		if errors.Is(err, sql.ErrNoRows) || err == nil && state != "READY" {
-			return false, &failure{409, "NOVEL_QWEN_AUDIO_NOT_PREPARED", false}
-		}
-		if err != nil {
-			return false, err
-		}
-	}
-	_, err = tx.ExecContext(ctx, `INSERT IGNORE INTO novel_go_audio_publication(source_key,revision,voice) VALUES(?,?,?)`, ep.sourceKey(), revision, voice)
-	if err != nil {
-		return false, err
-	}
-	if err = tx.Commit(); err != nil {
-		return false, err
-	}
-	return true, nil
 }
 
 // playback は現在版の日本語 Opus 一片を返す。共用 TTS が設定されたときだけ不足分を作成する。
@@ -405,7 +287,7 @@ func (n *nativeNovel) playback(ctx context.Context, auth http.Header, ep episode
 	}
 
 	// 版と分割を確定した後に公開状態を調べる。READY の資産でも公開前にはストアから配信しない。
-	show, err := n.published(ctx, ep, in.Revision, in.Voice)
+	show, err := n.audioStore.Published(ctx, ep.sourceKey(), in.Revision, in.Voice)
 	if err != nil {
 		return nil, err
 	}
@@ -488,8 +370,8 @@ func (n *nativeNovel) waitForReadAheadPredecessor(ctx context.Context, identity 
 	}
 
 	// 完了時に待機処理は消えるため、すでに保存済みなら資産の行で先行完了を確認する。
-	row, err := n.asset(ctx, identity)
-	if errors.Is(err, sql.ErrNoRows) || err == nil && row.State != "READY" {
+	row, err := n.audioStore.Get(ctx, identity)
+	if errors.Is(err, narration.ErrAssetMissing) || err == nil && row.State != "READY" {
 		return &failure{409, "NOVEL_AUDIO_READ_AHEAD_UNAVAILABLE", false}
 	}
 	return err
@@ -497,8 +379,8 @@ func (n *nativeNovel) waitForReadAheadPredecessor(ctx context.Context, identity 
 
 // playableAsset は READY の資産だけを読み、欠損と一時的なストレージ障害を区別する。
 func (n *nativeNovel) playableAsset(ctx context.Context, item part) (nativeAsset, []byte, error) {
-	row, err := n.asset(ctx, item.Identity)
-	if errors.Is(err, sql.ErrNoRows) || err == nil && row.State != "READY" {
+	row, err := n.audioStore.Get(ctx, item.Identity)
+	if errors.Is(err, narration.ErrAssetMissing) || err == nil && row.State != "READY" {
 		return row, nil, &failure{409, "NOVEL_QWEN_AUDIO_NOT_PREPARED", false}
 	}
 	if err != nil {

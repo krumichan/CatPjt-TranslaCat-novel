@@ -16,6 +16,8 @@ import (
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
+
+	"translacat/novel/internal/adapters/mysqlglossary"
 )
 
 var syntheticSecret = []byte("synthetic-novel-verification-key-32")
@@ -145,7 +147,7 @@ func TestMySQLGlossaryCompatibility(t *testing.T) {
 		}
 	}
 	app, err := New(context.Background(), Config{
-		Glossaries: SQLGlossary{DB: db}, InternalSecret: base64.StdEncoding.EncodeToString(syntheticSecret),
+		Glossaries: mysqlglossary.Reader{DB: db}, InternalSecret: base64.StdEncoding.EncodeToString(syntheticSecret),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -159,7 +161,7 @@ func TestMySQLGlossaryCompatibility(t *testing.T) {
 			t.Fatalf("unexpected isolated glossary response: %d %s", rec.Code, rec.Body)
 		}
 	}
-	empty, err := (SQLGlossary{DB: db}).ReadGlossary(ctx, "syosyetu:n0001aa", 73, "ko")
+	empty, err := (mysqlglossary.Reader{DB: db}).ReadGlossary(ctx, "syosyetu:n0001aa", 73, "ko")
 	if err != nil || empty.Version != "empty-v1" || empty.Terms == nil || len(empty.Terms) != 0 {
 		t.Fatalf("empty glossary: %+v, %v", empty, err)
 	}

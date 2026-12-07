@@ -162,7 +162,8 @@ func TestNovelOwnedFeaturesWithoutCore(t *testing.T) {
 		}
 	}))
 	defer dependency.Close()
-	origin, stop := launchNativeFixture(t, ctx, bin, dsn, "", dependency.URL, dependency.URL, dependency.URL,
+	// 個人 WAV 互換経路を選ぶ。共有 Opus の合成と公開は独立したフィクスチャで検証する。
+	origin, stop := launchNativeFixture(t, ctx, bin, dsn, "", dependency.URL, dependency.URL, "",
 		"NOVEL_NATIVE_SYOSYETU_HTML_ORIGIN="+dependency.URL, "NOVEL_NATIVE_KAKUYOMU_HTML_ORIGIN="+dependency.URL,
 		"NOVEL_NATIVE_RUBY_URL="+dependency.URL, "NOVEL_NATIVE_RUBY_TOKEN="+ownedTestRubyToken,
 		"NOVEL_NATIVE_WAV_URL="+dependency.URL, "NOVEL_NATIVE_WAV_TOKEN="+ownedTestWAVToken,

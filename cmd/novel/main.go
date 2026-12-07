@@ -14,6 +14,7 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 
+	"translacat/novel/internal/adapters/mysqlglossary"
 	"translacat/novel/internal/service"
 )
 
@@ -71,7 +72,7 @@ func run(ctx context.Context) error {
 				}
 			}
 		} else {
-			config.Glossaries = service.SQLGlossary{DB: db}
+			config.Glossaries = mysqlglossary.Reader{DB: db}
 		}
 	}
 
