@@ -114,14 +114,14 @@ type preparedAudio struct {
 }
 
 type flight struct {
-	done        chan struct{}
-	result      preparedAudio
-	err         error
-	waiters     int
-	cancel      context.CancelFunc
-	idleTimer   *time.Timer
-	bufferMs    int
-	promotion   chan int
+	done      chan struct{}
+	result    preparedAudio
+	err       error
+	waiters   int
+	cancel    context.CancelFunc
+	idleTimer *time.Timer
+	bufferMs  int
+	promotion chan int
 }
 
 type failure struct {
@@ -305,6 +305,23 @@ func (p *preparation) obtain(ctx context.Context, auth http.Header, ep episode, 
 		return preparedAudio{}, ctx.Err()
 	case <-work.done:
 		return work.result, work.err
+	}
+}
+
+// awaitExisting は先の要求の完了だけを待つ。中断された先行要求を再開したり、合成枠を取得したりしない。
+func (p *preparation) awaitExisting(ctx context.Context, identity string) (bool, error) {
+	p.mu.Lock()
+	work := p.pending[identity]
+	p.mu.Unlock()
+	if work == nil {
+		return false, nil
+	}
+
+	select {
+	case <-ctx.Done():
+		return true, ctx.Err()
+	case <-work.done:
+		return true, work.err
 	}
 }
 

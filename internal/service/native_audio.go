@@ -37,14 +37,15 @@ type nativeUpload struct {
 }
 
 type nativePlayback struct {
-	Revision string  `json:"revision"`
-	Segment  string  `json:"segmentId"`
-	Language string  `json:"language"`
-	Index    int     `json:"partIndex"`
-	Target   *string `json:"targetLanguage"`
-	Voice    string  `json:"voice"`
-	BufferMs int     `json:"bufferMs,omitempty"`
-	Attempt  int     `json:"retryAttempt,omitempty"`
+	Revision     string  `json:"revision"`
+	Segment      string  `json:"segmentId"`
+	Language     string  `json:"language"`
+	Index        int     `json:"partIndex"`
+	Target       *string `json:"targetLanguage"`
+	Voice        string  `json:"voice"`
+	BufferMs     int     `json:"bufferMs,omitempty"`
+	Attempt      int     `json:"retryAttempt,omitempty"`
+	AfterSegment string  `json:"afterSegmentId,omitempty"`
 }
 
 // nativeVoice は既存共有 Opus の二つのプロファイルだけを受け入れる。
@@ -403,11 +404,33 @@ func (n *nativeNovel) playback(ctx context.Context, auth http.Header, ep episode
 		return nil, &failure{409, "NOVEL_QWEN_AUDIO_NOT_PREPARED", false}
 	}
 	item := items[pos]
+	var predecessor *part
+	if in.AfterSegment != "" {
+		// 先の合成は、同じ原文・音声で直前の単一 part を指定した場合だけ許可する。
+		if n.preparer == nil || pos == 0 || in.Index != 0 || items[pos-1].Index != 0 || items[pos-1].Segment != in.AfterSegment {
+			return nil, &failure{409, "NOVEL_AUDIO_READ_AHEAD_UNAVAILABLE", false}
+		}
+		predecessor = &items[pos-1]
+	}
+
 	row, data, err := n.playableAsset(ctx, item)
 	disposition := "shared-hit"
 	fresh := false
+	timings := map[string]any{}
 	var missing *failure
 	if n.preparer != nil && errors.As(err, &missing) && missing.code == "NOVEL_QWEN_AUDIO_NOT_PREPARED" {
+		if predecessor != nil {
+			// 直前の保存を待つ時間は、この片そのものの取得時間と区別する。
+			start := time.Now()
+			if err := n.waitForReadAheadPredecessor(ctx, predecessor.Identity); err != nil {
+				return nil, err
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			timings["predecessorWaitMs"] = time.Since(start).Milliseconds()
+		}
+
 		// 先行準備と同じ冪等キー・合成枠を共有し、保存後に通常のチェックサム検証を通す。
 		var prepared preparedAudio
 		prepared, err = n.preparer.obtain(ctx, auth, ep, preparationRequest{
@@ -427,12 +450,35 @@ func (n *nativeNovel) playback(ctx context.Context, auth http.Header, ep episode
 	reply := map[string]any{"revision": in.Revision, "segmentId": in.Segment, "language": "ja", "partIndex": in.Index,
 		"partCount": segments, "audioBase64": data, "contentType": preparedFormat, "durationSeconds": row.Duration,
 		"provider": "qwen", "model": preparedModel, "audioPolicyVersion": in.Voice + "-v1|" + preparedModel,
-		"cacheDisposition": disposition, "traceId": jobID(), "timings": map[string]any{}}
+		"cacheDisposition": disposition, "traceId": jobID(), "timings": timings}
 	// Novel の保存ミスだけでは TTS の再利用を判定できないため、現在の新規合成を別の項目で示す。
 	if fresh {
 		reply["freshSynthesis"] = true
 	}
 	return reply, nil
+}
+
+// waitForReadAheadPredecessor は先の要求が保存した資産だけを待ち、この要求から先の合成を作らない。
+func (n *nativeNovel) waitForReadAheadPredecessor(ctx context.Context, identity string) error {
+	// 遅い最初の合成を次の音声要求の通信期限に重ね続けない。期限内に準備できなければ通常取得へ戻す。
+	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if found, err := n.preparer.awaitExisting(waitCtx, identity); found {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err == nil {
+			return nil
+		}
+		return &failure{409, "NOVEL_AUDIO_READ_AHEAD_UNAVAILABLE", false}
+	}
+
+	// 完了時に待機処理は消えるため、すでに保存済みなら資産の行で先行完了を確認する。
+	row, err := n.asset(ctx, identity)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && row.State != "READY" {
+		return &failure{409, "NOVEL_AUDIO_READ_AHEAD_UNAVAILABLE", false}
+	}
+	return err
 }
 
 // playableAsset は READY の資産だけを読み、欠損と一時的なストレージ障害を区別する。
