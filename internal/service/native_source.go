@@ -11,7 +11,13 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"translacat/novel/internal/adapters/mysqlaccount"
+	"translacat/novel/internal/adapters/mysqlcatalog"
+	"translacat/novel/internal/adapters/mysqlglossary"
+	"translacat/novel/internal/adapters/mysqlnarration"
 	"translacat/novel/internal/adapters/mysqltranslation"
+	"translacat/novel/internal/catalog"
+	"translacat/novel/internal/narration"
 	"translacat/novel/internal/translation"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -25,6 +31,10 @@ var nativeModelName = regexp.MustCompile(`^[A-Za-z0-9._:/-]{1,100}$`)
 type nativeNovel struct {
 	ctx           context.Context
 	db            *sql.DB
+	accounts      mysqlaccount.Store
+	catalogs      catalog.Store
+	audioStore    narration.Store
+	privateAudio  narration.PrivateStore
 	source        sourceProvider
 	translator    translationProvider
 	translations  translation.Store
@@ -73,7 +83,7 @@ func newNative(ctx context.Context, cfg *NativeConfig, encodedSecret string) (*n
 	// 認証ポートの指定を優先し、未指定の構成では既存ゲートウェイの署名契約を使う。
 	authority := cfg.Authority
 	if authority == nil {
-		legacy, err := newGlossary(SQLGlossary{DB: cfg.DB}, encodedSecret)
+		legacy, err := newGlossary(mysqlglossary.Reader{DB: cfg.DB}, encodedSecret)
 		if err != nil {
 			return nil, err
 		}
@@ -141,7 +151,10 @@ func newNative(ctx context.Context, cfg *NativeConfig, encodedSecret string) (*n
 			return nil, fmt.Errorf("Novel personal audio needs private object deletion")
 		}
 	}
-	return &nativeNovel{ctx: ctx, db: cfg.DB, source: source, translator: translator,
+	audio := mysqlnarration.Store{DB: cfg.DB}
+	return &nativeNovel{ctx: ctx, db: cfg.DB, accounts: mysqlaccount.Store{DB: cfg.DB},
+		catalogs: mysqlcatalog.Store{DB: cfg.DB}, audioStore: audio, privateAudio: audio,
+		source: source, translator: translator,
 		translations: mysqltranslation.New(cfg.DB, requireNovelActor), objects: objects, wav: wav, ruby: ruby,
 		wavSlots: make(chan struct{}, 4), wavWait: make(chan struct{}, 24),
 		deletionToken: cfg.AccountDeletionToken,

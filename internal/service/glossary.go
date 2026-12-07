@@ -2,9 +2,7 @@ package service
 
 import (
 	"context"
-	"database/sql"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -21,30 +19,6 @@ type Glossary = translation.Glossary
 // GlossaryReader は Novel が所有するスキーマに限定した、利用者・作品・対象言語による辞書読み取りポート。
 type GlossaryReader interface {
 	ReadGlossary(context.Context, string, int64, string) (Glossary, error)
-}
-
-// SQLGlossary は最新 Spring の Novel 辞書行を変更せずに読む。
-type SQLGlossary struct{ DB *sql.DB }
-
-// ReadGlossary は一つの SQL 文で辞書スナップショットを読み、未登録時の旧既定値を返す。
-func (s SQLGlossary) ReadGlossary(ctx context.Context, workKey string, actor int64, target string) (Glossary, error) {
-	out := Glossary{Version: "empty-v1", Terms: map[string]string{}, Target: target}
-	var terms []byte
-	// 版と語句を同じ行から読み、別々の更新時点を組み合わせない。作品・利用者・言語で検索を限定する。
-	err := s.DB.QueryRowContext(ctx, `SELECT glossary_version, terms_json FROM novel_glossary
-		WHERE work_key=? AND actor_id=? AND target_language=?`, workKey, actor, target).Scan(&out.Version, &terms)
-	if errors.Is(err, sql.ErrNoRows) {
-		return out, nil
-	}
-	if err != nil {
-		return Glossary{}, err
-	}
-
-	// 未登録時だけ既定辞書を返す。保存済みの内容が壊れていれば空の辞書として扱わず失敗を返す。
-	if err := json.Unmarshal(terms, &out.Terms); err != nil || out.Terms == nil {
-		return Glossary{}, fmt.Errorf("invalid stored glossary")
-	}
-	return out, nil
 }
 
 type internalGlossary struct {
@@ -84,7 +58,7 @@ func (g *internalGlossary) authenticate(c *gin.Context) {
 	c.Next()
 }
 
-// serve は REST の入力を検証し、所有する SQL ポートの失敗を再試行可能とする。
+// serve は REST の入力を検証し、辞書読み取りポートの失敗を再試行可能とする。
 func (g *internalGlossary) serve(c *gin.Context) {
 	w, r := c.Writer, c.Request
 	// 作品と対応プラットフォームを検査し、有効な作品識別子でだけ辞書検索を準備する。
