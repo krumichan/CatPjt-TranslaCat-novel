@@ -220,17 +220,28 @@ func TestNativeNovelWithoutCore(t *testing.T) {
 		Audio       []byte `json:"audioBase64"`
 		Format      string `json:"contentType"`
 		Disposition string `json:"cacheDisposition"`
+		Fresh       bool   `json:"freshSynthesis"`
 	}
 	if json.Unmarshal(played.body, &audio) != nil || audio.Format != "audio/ogg" ||
-		audio.Disposition != "GENERATED" || !bytes.Equal(audio.Audio, opus) || calls.Load() != 1 {
+		audio.Disposition != "GENERATED" || !audio.Fresh || !bytes.Equal(audio.Audio, opus) || calls.Load() != 1 {
 		t.Fatal("cold playback did not generate the first part once")
+	}
+
+	// 先頭の保存を確認してから後続を合成し、既存キャッシュの再準備では追加合成しない。
+	ahead := map[string]any{"revision": fixture.Source.Revision, "segmentId": fixture.Source.Segments[1].ID,
+		"language": "ja", "partIndex": 0, "voice": fixtureVoice, "bufferMs": 450, "afterSegmentId": firstID}
+	next := call("POST", address+"/audio", auth, ahead)
+	assert(next, 200, "")
+	if !strings.Contains(string(next.body), "\"predecessorWaitMs\"") || calls.Load() != 2 {
+		t.Fatal("read-ahead did not confirm the predecessor before generating the next part")
 	}
 	assert(call("POST", key, auth, prepare), 200, "")
 	assert(call("PUT", admin+"/publication?revision="+fixture.Source.Revision+"&voice="+fixtureVoice, auth, nil), 200, "")
 	warm := call("POST", address+"/audio", auth, data)
 	assert(warm, 200, "")
+	audio.Fresh = false
 	if json.Unmarshal(warm.body, &audio) != nil || audio.Disposition != "shared-hit" ||
-		!bytes.Equal(audio.Audio, opus) {
+		audio.Fresh || !bytes.Equal(audio.Audio, opus) {
 		t.Fatal("published playback missed the shared cache")
 	}
 
@@ -512,11 +523,16 @@ func nativeFixtureTTS(t *testing.T, opus []byte) (*httptest.Server, *atomic.Int3
 			// 同一キーの並行受付でも初回だけを TTS の新規作業として数える。
 			id := hash(r.Header.Get("Idempotency-Key"))[:32]
 			lock.Lock()
-			if !jobs[id] {
+			exists := jobs[id]
+			if !exists {
 				calls.Add(1)
 				jobs[id] = true
 			}
 			lock.Unlock()
+			if exists {
+				_ = json.NewEncoder(w).Encode(ttsJob{ID: id, State: "succeeded", Format: "opus"})
+				return
+			}
 			w.WriteHeader(202)
 			_ = json.NewEncoder(w).Encode(ttsJob{ID: id, State: "queued", Format: "opus"})
 			return
@@ -535,6 +551,7 @@ func nativeFixtureTTS(t *testing.T, opus []byte) (*httptest.Server, *atomic.Int3
 			_, _ = io.Copy(w, bytes.NewReader(opus))
 			return
 		}
-		_ = json.NewEncoder(w).Encode(ttsJob{ID: id, State: "succeeded", Format: "opus"})
+		cacheHit := false
+		_ = json.NewEncoder(w).Encode(ttsJob{ID: id, State: "succeeded", Format: "opus", CacheHit: &cacheHit})
 	})), &calls
 }
