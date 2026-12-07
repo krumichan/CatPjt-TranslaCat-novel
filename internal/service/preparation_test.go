@@ -60,7 +60,7 @@ type fixtureSpeech struct {
 }
 
 // opus は共有処理の同時要求を観測する合成スタブ。
-func (f *fixtureSpeech) opus(ctx context.Context, input synthesisRequest) ([]byte, error) {
+func (f *fixtureSpeech) opus(ctx context.Context, input synthesisRequest) (opusSynthesis, error) {
 	f.mutex.Lock()
 	f.called = append(f.called, input.text)
 	broken := f.fail
@@ -69,14 +69,14 @@ func (f *fixtureSpeech) opus(ctx context.Context, input synthesisRequest) ([]byt
 		f.started <- struct{}{}
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return opusSynthesis{}, ctx.Err()
 		case <-f.unblock:
 		}
 	}
 	if broken {
-		return nil, &failure{503, "NOVEL_SHARED_TTS_UNAVAILABLE", true}
+		return opusSynthesis{}, &failure{503, "NOVEL_SHARED_TTS_UNAVAILABLE", true}
 	}
-	return []byte("isolated fixture audio"), nil
+	return opusSynthesis{data: []byte("isolated fixture audio")}, nil
 }
 
 var fixtureEpisode = episode{"kakuyomu", "900719925474099300100", "900719925474099300101"}

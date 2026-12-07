@@ -52,18 +52,26 @@ type ttsJobRequest struct {
 }
 
 type ttsJob struct {
-	ID     string `json:"job_id"`
-	State  string `json:"state"`
-	Format string `json:"format"`
+	ID       string `json:"job_id"`
+	State    string `json:"state"`
+	Format   string `json:"format"`
+	CacheHit *bool  `json:"cache_hit"`
+}
+
+// opusSynthesis はオーディオと、現在の要求中に新規合成が終わったかどうかを保持する。
+type opusSynthesis struct {
+	data  []byte
+	fresh bool
 }
 
 // opus は Spring の保存単位を維持しながら、共有 TTS の文字数制限内で生成する。
-func (t *ttsClient) opus(ctx context.Context, input synthesisRequest) ([]byte, error) {
+func (t *ttsClient) opus(ctx context.Context, input synthesisRequest) (opusSynthesis, error) {
 	ctx, cancel := context.WithTimeout(ctx, preparationTimeout)
 	defer cancel()
 	deadline, _ := ctx.Deadline()
 	texts := ttsTexts(input.text)
 	chunks := make([][]byte, 0, len(texts))
+	fresh := true
 	for i, text := range texts {
 		// 分割後のキーは保存 identity と意図的な再試行番号から決め、再生速度を固定する。
 		key := fmt.Sprintf("%s:%d:%d", input.identity, input.attempt, i)
@@ -78,20 +86,22 @@ func (t *ttsClient) opus(ctx context.Context, input synthesisRequest) ([]byte, e
 			req.BufferMs = input.bufferMs
 		default:
 		}
-		audio, bufferMs, err := t.chunk(ctx, key, req, input.promote)
+		result, bufferMs, err := t.chunk(ctx, key, req, input.promote)
 		if err != nil {
-			return nil, err
+			return opusSynthesis{}, err
 		}
 		input.bufferMs = bufferMs
-		chunks = append(chunks, audio)
+		chunks = append(chunks, result.data)
+		fresh = fresh && result.fresh
 	}
 	if len(chunks) == 0 {
-		return nil, &failure{422, "AUDIO_TEXT_INVALID", false}
+		return opusSynthesis{}, &failure{422, "AUDIO_TEXT_INVALID", false}
 	}
 	if len(chunks) == 1 {
-		return chunks[0], nil
+		return opusSynthesis{data: chunks[0], fresh: fresh}, nil
 	}
-	return t.combine(ctx, chunks)
+	data, err := t.combine(ctx, chunks)
+	return opusSynthesis{data: data, fresh: fresh && err == nil}, err
 }
 
 // ttsTexts は Unicode コードポイントを維持し、上限付近にある句点を優先して分割する。
@@ -117,11 +127,14 @@ func ttsTexts(text string) []string {
 }
 
 // chunk は TTS へ一度接収し、同じジョブ ID の状態を追って完成したオーディオだけを取得する。
-func (t *ttsClient) chunk(ctx context.Context, key string, input ttsJobRequest, promote <-chan int) ([]byte, int, error) {
+func (t *ttsClient) chunk(ctx context.Context, key string, input ttsJobRequest, promote <-chan int) (opusSynthesis, int, error) {
 	job, err := t.submit(ctx, key, input)
 	if err != nil {
-		return nil, input.BufferMs, err
+		return opusSynthesis{}, input.BufferMs, err
 	}
+
+	// 受付時点で完了済みのジョブは、過去に成功した冪等キーも含むため新規合成に数えない。
+	wasPending := job.State == "queued" || job.State == "running"
 	path := ttsJobsPath + "/" + job.ID
 	terminal := false
 	defer func() {
@@ -136,16 +149,17 @@ func (t *ttsClient) chunk(ctx context.Context, key string, input ttsJobRequest, 
 		case "succeeded":
 			terminal = true
 			data, err := t.download(ctx, path+"/audio")
-			return data, input.BufferMs, err
+			fresh := wasPending && job.CacheHit != nil && !*job.CacheHit && err == nil
+			return opusSynthesis{data: data, fresh: fresh}, input.BufferMs, err
 		case "expired":
 			terminal = true
-			return nil, input.BufferMs, &failure{504, "NOVEL_SHARED_TTS_DEADLINE", true}
+			return opusSynthesis{}, input.BufferMs, &failure{504, "NOVEL_SHARED_TTS_DEADLINE", true}
 		case "failed", "cancelled":
 			terminal = true
-			return nil, input.BufferMs, &failure{503, "NOVEL_SHARED_TTS_JOB_TERMINAL", true}
+			return opusSynthesis{}, input.BufferMs, &failure{503, "NOVEL_SHARED_TTS_JOB_TERMINAL", true}
 		case "queued", "running":
 		default:
-			return nil, input.BufferMs, &failure{502, "NOVEL_SHARED_TTS_RESPONSE_INVALID", false}
+			return opusSynthesis{}, input.BufferMs, &failure{502, "NOVEL_SHARED_TTS_RESPONSE_INVALID", false}
 		}
 
 		// 低い再生バッファを検知した場合に限り、同じキーで順番を昇格させる。
@@ -153,7 +167,7 @@ func (t *ttsClient) chunk(ctx context.Context, key string, input ttsJobRequest, 
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return nil, input.BufferMs, ctx.Err()
+			return opusSynthesis{}, input.BufferMs, ctx.Err()
 		case buffer := <-promote:
 			timer.Stop()
 			if buffer >= input.BufferMs {
@@ -166,19 +180,19 @@ func (t *ttsClient) chunk(ctx context.Context, key string, input ttsJobRequest, 
 			}
 			updated, err := t.submit(ctx, key, input)
 			if err != nil {
-				return nil, input.BufferMs, err
+				return opusSynthesis{}, input.BufferMs, err
 			}
 			if updated.ID != job.ID {
-				return nil, input.BufferMs, &failure{502, "NOVEL_SHARED_TTS_RESPONSE_INVALID", false}
+				return opusSynthesis{}, input.BufferMs, &failure{502, "NOVEL_SHARED_TTS_RESPONSE_INVALID", false}
 			}
 			job = updated
 		case <-timer.C:
 			job, err = t.status(ctx, path, job.ID)
 			if err != nil {
 				if ctx.Err() != nil {
-					return nil, input.BufferMs, ctx.Err()
+					return opusSynthesis{}, input.BufferMs, ctx.Err()
 				}
-				return nil, input.BufferMs, err
+				return opusSynthesis{}, input.BufferMs, err
 			}
 		}
 	}

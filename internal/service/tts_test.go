@@ -31,6 +31,7 @@ type submittedTTS struct {
 // TestAsyncTTSWireContract は予約と昇格が同じキーを使い、完成音声だけを受信することを確認する。
 func TestAsyncTTSWireContract(t *testing.T) {
 	offered := make(chan submittedTTS, 2)
+	cacheHit := false
 	profile := ttsJob{ID: fixtureTTSID, Format: "opus", State: "queued"}
 	audio := append([]byte("OggS"), bytes.Repeat([]byte("x"), 24)...)
 	audio = append(audio, []byte("OpusHead")...)
@@ -58,6 +59,7 @@ func TestAsyncTTSWireContract(t *testing.T) {
 			state := profile
 			if postCount.Load() == 2 {
 				state.State = "succeeded"
+				state.CacheHit = &cacheHit
 			}
 			_ = json.NewEncoder(w).Encode(state)
 		case r.Method == http.MethodGet && r.URL.Path == ttsJobsPath+"/"+fixtureTTSID+"/audio":
@@ -81,8 +83,8 @@ func TestAsyncTTSWireContract(t *testing.T) {
 		got, err := adapter.opus(ctx, synthesisRequest{
 			identity: hash("fixture"), text: "猫の声。", voice: fixtureVoice, bufferMs: 15000, attempt: 1, promote: promote,
 		})
-		if err == nil && !bytes.Equal(got, audio) {
-			err = errors.New("Opus changed during relay")
+		if err == nil && (!bytes.Equal(got.data, audio) || !got.fresh) {
+			err = errors.New("Opus or synthesis freshness changed during relay")
 		}
 		result <- err
 	}()
@@ -100,6 +102,53 @@ func TestAsyncTTSWireContract(t *testing.T) {
 	}
 	if err := <-result; err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestTTSReusedAudioIsNotFresh は完了済みキーと TTS キャッシュを新規合成から除外する。
+func TestTTSReusedAudioIsNotFresh(t *testing.T) {
+	hit, miss := true, false
+	audio := append([]byte("OggS"), bytes.Repeat([]byte("x"), 24)...)
+	audio = append(audio, []byte("OpusHead")...)
+	audio = append(audio, bytes.Repeat([]byte("x"), 11)...)
+
+	// 完了済みの同じキーでは、元の生成時に cache_hit=false でも今回の合成は行われない。
+	for _, tc := range []struct {
+		name, submittedState string
+		cacheHit             *bool
+	}{
+		{"completed idempotent job", "succeeded", &miss},
+		{"shared audio cache", "queued", &hit},
+		{"legacy response without cache state", "queued", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case ttsJobsPath:
+					w.WriteHeader(http.StatusAccepted)
+					_ = json.NewEncoder(w).Encode(ttsJob{ID: fixtureTTSID, State: tc.submittedState, Format: "opus", CacheHit: tc.cacheHit})
+				case ttsJobsPath + "/" + fixtureTTSID:
+					_ = json.NewEncoder(w).Encode(ttsJob{ID: fixtureTTSID, State: "succeeded", Format: "opus", CacheHit: tc.cacheHit})
+				case ttsJobsPath + "/" + fixtureTTSID + "/audio":
+					w.Header().Set("Content-Type", "audio/ogg; codecs=opus")
+					_, _ = w.Write(audio)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer stub.Close()
+			origin, err := url.Parse(stub.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			adapter := &ttsClient{origin: origin, client: stub.Client(), token: fixtureTTSToken}
+
+			// 再利用された音声も正常に再生でき、新規合成のフラグだけが立たない。
+			got, err := adapter.opus(t.Context(), synthesisRequest{identity: hash(tc.name), text: "猫の声。", voice: fixtureVoice})
+			if err != nil || !bytes.Equal(got.data, audio) || got.fresh {
+				t.Fatalf("wanted reusable audio without a fresh synthesis signal, got fresh=%v, err=%v", got.fresh, err)
+			}
+		})
 	}
 }
 

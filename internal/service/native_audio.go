@@ -405,27 +405,34 @@ func (n *nativeNovel) playback(ctx context.Context, auth http.Header, ep episode
 	item := items[pos]
 	row, data, err := n.playableAsset(ctx, item)
 	disposition := "shared-hit"
+	fresh := false
 	var missing *failure
 	if n.preparer != nil && errors.As(err, &missing) && missing.code == "NOVEL_QWEN_AUDIO_NOT_PREPARED" {
 		// 先行準備と同じ冪等キー・合成枠を共有し、保存後に通常のチェックサム検証を通す。
-		var prepared string
+		var prepared preparedAudio
 		prepared, err = n.preparer.obtain(ctx, auth, ep, preparationRequest{
 			Revision: in.Revision, Voice: in.Voice, BufferMs: in.BufferMs, Attempt: in.Attempt,
 		}, item)
 		if err == nil {
 			row, data, err = n.playableAsset(ctx, item)
-			if prepared != "ready" {
+			if prepared.disposition != "ready" {
 				disposition = "GENERATED"
+				fresh = prepared.fresh
 			}
 		}
 	}
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"revision": in.Revision, "segmentId": in.Segment, "language": "ja", "partIndex": in.Index,
+	reply := map[string]any{"revision": in.Revision, "segmentId": in.Segment, "language": "ja", "partIndex": in.Index,
 		"partCount": segments, "audioBase64": data, "contentType": preparedFormat, "durationSeconds": row.Duration,
 		"provider": "qwen", "model": preparedModel, "audioPolicyVersion": in.Voice + "-v1|" + preparedModel,
-		"cacheDisposition": disposition, "traceId": jobID(), "timings": map[string]any{}}, nil
+		"cacheDisposition": disposition, "traceId": jobID(), "timings": map[string]any{}}
+	// Novel の保存ミスだけでは TTS の再利用を判定できないため、現在の新規合成を別の項目で示す。
+	if fresh {
+		reply["freshSynthesis"] = true
+	}
+	return reply, nil
 }
 
 // playableAsset は READY の資産だけを読み、欠損と一時的なストレージ障害を区別する。

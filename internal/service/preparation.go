@@ -104,12 +104,18 @@ type audioStore interface {
 }
 
 type synthesizer interface {
-	opus(context.Context, synthesisRequest) ([]byte, error)
+	opus(context.Context, synthesisRequest) (opusSynthesis, error)
+}
+
+// preparedAudio は資産の準備結果と、現在の TTS 合成を確認できたかどうかを伝える。
+type preparedAudio struct {
+	disposition string
+	fresh       bool
 }
 
 type flight struct {
 	done        chan struct{}
-	disposition string
+	result      preparedAudio
 	err         error
 	waiters     int
 	cancel      context.CancelFunc
@@ -224,10 +230,11 @@ func (p *preparation) prepare(ctx context.Context, auth http.Header, ep episode,
 		}
 		disposition := "ready"
 		if !item.Ready {
-			disposition, err = p.obtain(ctx, auth, ep, in, item)
+			ready, err := p.obtain(ctx, auth, ep, in, item)
 			if err != nil {
 				return preparationResult{}, err
 			}
+			disposition = ready.disposition
 		}
 		result.Parts = append(result.Parts, partResult{item.Segment, item.Index, disposition})
 	}
@@ -264,13 +271,13 @@ func hash(text string) string {
 }
 
 // obtain は同じ資産への合成を結合し、接続が残る間は他の呼び出しのために続行する。
-func (p *preparation) obtain(ctx context.Context, auth http.Header, ep episode, in preparationRequest, item part) (string, error) {
+func (p *preparation) obtain(ctx context.Context, auth http.Header, ep episode, in preparationRequest, item part) (preparedAudio, error) {
 	p.mu.Lock()
 	work := p.pending[item.Identity]
 	if work == nil {
 		if len(p.pending) >= 16 {
 			p.mu.Unlock()
-			return "", &failure{503, "NOVEL_AUDIO_PREPARATION_BUSY", true}
+			return preparedAudio{}, &failure{503, "NOVEL_AUDIO_PREPARATION_BUSY", true}
 		}
 		workCtx, cancel := context.WithTimeout(p.ctx, preparationTimeout)
 		work = &flight{done: make(chan struct{}), cancel: cancel, bufferMs: in.BufferMs, promotion: make(chan int, 1)}
@@ -295,9 +302,9 @@ func (p *preparation) obtain(ctx context.Context, auth http.Header, ep episode, 
 
 	select {
 	case <-ctx.Done():
-		return "", ctx.Err()
+		return preparedAudio{}, ctx.Err()
 	case <-work.done:
-		return work.disposition, work.err
+		return work.result, work.err
 	}
 }
 
@@ -354,18 +361,18 @@ func (p *preparation) generate(ctx context.Context, work *flight, auth http.Head
 		return
 	}
 	if current.Parts[position].Ready {
-		work.disposition = "ready"
+		work.result.disposition = "ready"
 		return
 	}
 
 	// Spring のアップロードで現 revision、権限、音声検証、DB/R2 永続化を確定する。
-	data, err := p.speech.opus(ctx, synthesisRequest{
+	audio, err := p.speech.opus(ctx, synthesisRequest{
 		identity: item.Identity, text: item.Text, voice: in.Voice,
 		bufferMs: in.BufferMs, attempt: in.Attempt, promote: work.promotion,
 	})
 	if err == nil {
-		err = p.store.upload(ctx, auth, ep, in.Revision, in.Voice, item, data)
+		err = p.store.upload(ctx, auth, ep, in.Revision, in.Voice, item, audio.data)
 	}
 	work.err = err
-	work.disposition = "generated"
+	work.result = preparedAudio{disposition: "generated", fresh: audio.fresh && err == nil}
 }
