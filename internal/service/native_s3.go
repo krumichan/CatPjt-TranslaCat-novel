@@ -56,7 +56,8 @@ func (s *nativeS3) Get(ctx context.Context, key string) ([]byte, error) {
 	return s.object(ctx, http.MethodGet, key, nil)
 }
 
-// DeletePrivate は非共有 WAV の削除を再試行できるよう、存在しないキーも成功とする。
+// DeletePrivate は非公開の音声キーを照合して S3 から削除する。
+// 許可された WAV の名前に限定し、既に存在しなくても同じキーに対する再送は成功と扱う。
 func (s *nativeS3) DeletePrivate(ctx context.Context, key string) error {
 	if !privateObjectKey.MatchString(key) {
 		return fmt.Errorf("invalid private audio object key")
@@ -130,7 +131,8 @@ func (s *nativeS3) sign(req *http.Request, body []byte, now time.Time) {
 		", SignedHeaders="+names+", Signature="+hex.EncodeToString(signature))
 }
 
-// novelS3HMAC は SigV4 の導出段階を一つ計算する。
+// novelS3HMAC は呼び出し元が指定した鍵と文字列から HMAC-SHA256 の結果を返す。
+// S3 署名処理はその結果を次の導出段階に渡す。
 func novelS3HMAC(key []byte, material string) []byte {
 	mac := hmac.New(sha256.New, key)
 	_, _ = mac.Write([]byte(material))
