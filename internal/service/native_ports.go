@@ -44,11 +44,14 @@ type NovelActorAuthority interface {
 
 type nativeGatewayAuthority struct{ secret []byte }
 
-// Actor は旧 BE の署名つき管理者委任だけを受け付ける。
+// Actor は旧 BE が署名した管理者委任を照合し、許可された利用者 ID を返す。
+// 要求が取り消されたか委任を検証できない場合は、ID を返さずに対応するエラーを渡す。
 func (a nativeGatewayAuthority) Actor(ctx context.Context, authorization string) (int64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
+
+	// 取り消された要求に権限を付与しないよう、先に期限を確認し、その後で現在時刻の委任を照合する。
 	actor, denied := gatewayActor(authorization, a.secret, time.Now())
 	if denied != nil {
 		return 0, denied
@@ -134,7 +137,8 @@ func nativeProvider(input, token string) (*nativeHTTPProvider, error) {
 	return &nativeHTTPProvider{origin: origin, token: token, client: client}, nil
 }
 
-// episode は正規化された回の原文を取得する。URL と利用者認証は原文から採用しない。
+// episode は正規化済みの作品・回のキーで configured provider から原文を取得する。
+// 外部 URL や閲覧者の認証情報を入力から引き継がず、通信・応答の失敗は呼び出し側に返す。
 func (p *nativeHTTPProvider) episode(ctx context.Context, key episode) (nativeSource, error) {
 	var source nativeSource
 	err := p.call(ctx, http.MethodGet, "/v1/novel-source/"+key.platform+"/"+key.novel+"/episodes/"+key.id,
@@ -142,7 +146,8 @@ func (p *nativeHTTPProvider) episode(ctx context.Context, key episode) (nativeSo
 	return source, err
 }
 
-// catalog は旧 BE の body と同じ公開 DTO をアダプターから取得する。
+// catalog は指定のカタログ経路とクエリを原文アダプターへ渡し、旧 BE が使う公開 JSON を返す。
+// 取得結果の検証は利用側で行い、通信や JSON 読み取りの失敗は呼び出し元に伝える。
 func (p *nativeHTTPProvider) catalog(ctx context.Context, route string, query url.Values) (json.RawMessage, error) {
 	var raw json.RawMessage
 	err := p.call(ctx, http.MethodGet, "/v1/novel-source"+route, query, nil, &raw)
@@ -261,7 +266,8 @@ func (s nativeDiskStorage) Put(ctx context.Context, key string, data []byte) err
 	return os.Rename(stage.Name(), path)
 }
 
-// Get は音声の一意キーで一件だけを読み取る。
+// Get は許可された音声キーに対応するファイルを上限付きで読み取る。
+// 読み取り開始前の取り消し、キーの拒否、存在しないファイルや上限を超えたデータはエラーとして返す。
 func (s nativeDiskStorage) Get(ctx context.Context, key string) ([]byte, error) {
 	path, err := s.objectPath(key)
 	if err != nil {
@@ -270,6 +276,8 @@ func (s nativeDiskStorage) Get(ctx context.Context, key string) ([]byte, error) 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+
+	// キーと取り消し状態が確定した後にだけファイルを開き、アップロード時と同じ大きさの境界で読む。
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -278,7 +286,8 @@ func (s nativeDiskStorage) Get(ctx context.Context, key string) ([]byte, error) 
 	return readBounded(file, ttsOpusLimit)
 }
 
-// DeletePrivate は再試行できる WAV 消去だけを許可する。
+// DeletePrivate は退会処理で指定された利用者専用の WAV を削除する。
+// 非公開音声のキー形式だけを受け付ける。対象が既にない場合は成功として返し、削除は同じキーで再試行できる。
 func (s nativeDiskStorage) DeletePrivate(ctx context.Context, key string) error {
 	if !privateObjectKey.MatchString(key) {
 		return fmt.Errorf("invalid private audio object key")
@@ -290,6 +299,8 @@ func (s nativeDiskStorage) DeletePrivate(ctx context.Context, key string) error 
 	if err != nil {
 		return err
 	}
+
+	// 非公開キーを確定してから削除に進み、再送で既に消えた場合も完了として扱う。
 	err = os.Remove(path)
 	if os.IsNotExist(err) {
 		return nil

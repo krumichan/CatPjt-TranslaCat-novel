@@ -164,7 +164,8 @@ func awaitTTSSubmission(t *testing.T, ctx context.Context, offered <-chan submit
 	}
 }
 
-// TestAsyncTTSOnlyCancelsKnownJob は中断時に最後に確認したジョブだけを DELETE することを確認する。
+// TestAsyncTTSOnlyCancelsKnownJob は合成要求を中断するとき、既に ID を確認したジョブだけに削除を送ることを確認する。
+// 中断エラーと削除先の両方が期待どおりでなければ失敗する。
 func TestAsyncTTSOnlyCancelsKnownJob(t *testing.T) {
 	polled := make(chan struct{}, 1)
 	deleted := make(chan string, 1)
@@ -194,6 +195,8 @@ func TestAsyncTTSOnlyCancelsKnownJob(t *testing.T) {
 		_, err := adapter.opus(ctx, synthesisRequest{identity: hash("cancel"), text: "中断", voice: fixtureVoice})
 		done <- err
 	}()
+
+	// 状態を問い合わせた合図を待つことで、中断前に対象ジョブの ID が分かっている状態を作る。
 	select {
 	case <-polled:
 	case <-ctx.Done():
@@ -203,6 +206,8 @@ func TestAsyncTTSOnlyCancelsKnownJob(t *testing.T) {
 	if err := <-done; !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancellation: %v", err)
 	}
+
+	// 呼び出しの停止だけでは完了とせず、取り消しが既知の ID へ一度送られたことを確認する。
 	select {
 	case path := <-deleted:
 		if path != ttsJobsPath+"/"+fixtureTTSID {

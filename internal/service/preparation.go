@@ -251,11 +251,17 @@ func partPosition(parts []part, segment string, index int) int {
 	return -1
 }
 
-// validPart は合成前に Spring の入力ハッシュと共有 24 kbps Opus の識別子を照合する。
+// validPart は指定回の音声断片の位置、テキストハッシュ、旧 Spring と共有する Opus 識別子を照合する。
+// 不正な位置、空のテキスト、異なる原文・音声の識別子は合成に渡さず false を返す。
 func validPart(ep episode, voice string, item part) bool {
-	if !routeID.MatchString(item.Segment) || item.Index < 0 || item.Index > 4095 || strings.TrimSpace(item.Text) == "" {
+	if !routeID.MatchString(item.Segment) ||
+		item.Index < 0 ||
+		item.Index > 4095 ||
+		strings.TrimSpace(item.Text) == "" {
 		return false
 	}
+
+	// 入力が許容できる断片だと確認してからハッシュを取り直し、クライアントが送った識別値をそのまま信用しない。
 	textHash := hash(item.Text)
 	sourceKey := strings.Join([]string{ep.platform, ep.novel, ep.id}, ":")
 	identity := hash(strings.Join([]string{

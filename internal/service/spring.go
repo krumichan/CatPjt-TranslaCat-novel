@@ -17,7 +17,8 @@ type springAudio struct {
 	client *http.Client
 }
 
-// plan は既存の管理者 API で権限と現在の共有音声計画を取得する。
+// plan は既存 Spring の管理者経路へ回・音声と要求の認証情報を送り、共有音声の準備計画を取得する。
+// 応答の原文改訂や断片リストが欠ける場合は、合成せずに上流応答エラーを返す。
 func (s *springAudio) plan(ctx context.Context, auth http.Header, ep episode, voice string) (plan, error) {
 	query := url.Values{"voice": {voice}, "contentType": {preparedFormat}}
 	var response struct {
@@ -27,13 +28,16 @@ func (s *springAudio) plan(ctx context.Context, auth http.Header, ep episode, vo
 	if err != nil {
 		return plan{}, err
 	}
+
+	// 認証と通信が成功しても、原文改訂と有効な断片リストがそろうまで合成は始められない。
 	if response.Body == nil || response.Body.Revision == "" || response.Body.Parts == nil {
 		return plan{}, &failure{502, "NOVEL_AUDIO_PLAN_INVALID", false}
 	}
 	return *response.Body, nil
 }
 
-// upload は Spring が所有する共有属性および R2 保存手順を使って書き込む。
+// upload は断片の識別材料と音声を管理者経路へ送って保存を依頼する。
+// 応答の断片 ID が要求と異なれば、成功応答でも利用できない結果としてエラーを返す。
 func (s *springAudio) upload(ctx context.Context, auth http.Header, ep episode, revision, voice string, item part, audio []byte) error {
 	payload := struct {
 		Revision string `json:"revision"`
@@ -53,6 +57,8 @@ func (s *springAudio) upload(ctx context.Context, auth http.Header, ep episode, 
 	if err != nil {
 		return err
 	}
+
+	// 返却された識別子の一致を確認してから、要求した断片が保存されたものとして扱う。
 	if response.Body.Identity != item.Identity {
 		return &failure{502, "NOVEL_AUDIO_UPLOAD_RESULT_INVALID", false}
 	}
@@ -106,7 +112,8 @@ func (s *springAudio) request(ctx context.Context, auth http.Header, method stri
 	return nil
 }
 
-// readBounded は指定バイト数を超える上流応答を拒否する。
+// readBounded は指定バイト数までの応答をまとめて返す。入出力エラーまたは指定上限を超えた本文はエラー。
+// 上限と同じ長さの正しい応答を切り捨てないために、判定用の 1 バイト分だけ余分に読み取る。
 func readBounded(reader io.Reader, bound int64) ([]byte, error) {
 	data, err := io.ReadAll(io.LimitReader(reader, bound+1))
 	if err != nil {
