@@ -16,6 +16,8 @@ import (
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
+
+	"translacat/novel/internal/adapters/mysqlglossary"
 )
 
 var syntheticSecret = []byte("synthetic-novel-verification-key-32")
@@ -34,7 +36,8 @@ func syntheticJWT(role string, expiry time.Time) string {
 	return syntheticActorJWT(role, "73", expiry)
 }
 
-// syntheticActorJWT は複数の分離された actor の検証用トークンを発行する。
+// syntheticActorJWT はテスト専用鍵で権限・利用者・有効期限を指定したヘッダー値を作る。
+// 対象は合成の署名検証だけで、実際のアカウントやサービスの資格情報には使わない。
 func syntheticActorJWT(role, actor string, expiry time.Time) string {
 	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
 	claims, _ := json.Marshal(map[string]any{
@@ -48,7 +51,7 @@ func syntheticActorJWT(role, actor string, expiry time.Time) string {
 	return "Bearer " + unsigned + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
-// callGlossary は Gin の通常の GET エントリーポイントから辞書を読む。
+// callGlossary は任意のクエリと認証値で Gin の GET ルートを呼び、ステータス・ヘッダーと本文の記録を返す。
 func callGlossary(app http.Handler, query, auth string) *httptest.ResponseRecorder {
 	request := httptest.NewRequest(http.MethodGet, glossaryPath+query, nil)
 	request.Header.Set("Authorization", auth)
@@ -144,7 +147,7 @@ func TestMySQLGlossaryCompatibility(t *testing.T) {
 		}
 	}
 	app, err := New(context.Background(), Config{
-		Glossaries: SQLGlossary{DB: db}, InternalSecret: base64.StdEncoding.EncodeToString(syntheticSecret),
+		Glossaries: mysqlglossary.Reader{DB: db}, InternalSecret: base64.StdEncoding.EncodeToString(syntheticSecret),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -158,7 +161,7 @@ func TestMySQLGlossaryCompatibility(t *testing.T) {
 			t.Fatalf("unexpected isolated glossary response: %d %s", rec.Code, rec.Body)
 		}
 	}
-	empty, err := (SQLGlossary{DB: db}).ReadGlossary(ctx, "syosyetu:n0001aa", 73, "ko")
+	empty, err := (mysqlglossary.Reader{DB: db}).ReadGlossary(ctx, "syosyetu:n0001aa", 73, "ko")
 	if err != nil || empty.Version != "empty-v1" || empty.Terms == nil || len(empty.Terms) != 0 {
 		t.Fatalf("empty glossary: %+v, %v", empty, err)
 	}

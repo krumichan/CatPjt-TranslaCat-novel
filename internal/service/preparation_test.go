@@ -60,7 +60,7 @@ type fixtureSpeech struct {
 }
 
 // opus は共有処理の同時要求を観測する合成スタブ。
-func (f *fixtureSpeech) opus(ctx context.Context, input synthesisRequest) ([]byte, error) {
+func (f *fixtureSpeech) opus(ctx context.Context, input synthesisRequest) (opusSynthesis, error) {
 	f.mutex.Lock()
 	f.called = append(f.called, input.text)
 	broken := f.fail
@@ -69,19 +69,42 @@ func (f *fixtureSpeech) opus(ctx context.Context, input synthesisRequest) ([]byt
 		f.started <- struct{}{}
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return opusSynthesis{}, ctx.Err()
 		case <-f.unblock:
 		}
 	}
 	if broken {
-		return nil, &failure{503, "NOVEL_SHARED_TTS_UNAVAILABLE", true}
+		return opusSynthesis{}, &failure{503, "NOVEL_SHARED_TTS_UNAVAILABLE", true}
 	}
-	return []byte("isolated fixture audio"), nil
+	return opusSynthesis{data: []byte("isolated fixture audio")}, nil
 }
 
 var fixtureEpisode = episode{"kakuyomu", "900719925474099300100", "900719925474099300101"}
 
 const fixtureVoice = "qwen-prepared-01"
+
+// TestReadAheadWaitDoesNotRetainPredecessor は先行要求の存続と再実行が待機要求に依存しないことを確認する。
+func TestReadAheadWaitDoesNotRetainPredecessor(t *testing.T) {
+	work := &flight{done: make(chan struct{})}
+	p := &preparation{pending: map[string]*flight{"previous": work}}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	if found, err := p.awaitExisting(ctx, "previous"); !found || err != context.Canceled {
+		t.Fatalf("expected the read-ahead wait to cancel, found=%v err=%v", found, err)
+	}
+	if work.waiters != 0 {
+		t.Fatalf("read-ahead must not keep the preceding synthesis alive, waiters=%d", work.waiters)
+	}
+
+	close(work.done)
+	if found, err := p.awaitExisting(t.Context(), "previous"); !found || err != nil {
+		t.Fatalf("expected the completed predecessor, found=%v err=%v", found, err)
+	}
+	if found, err := p.awaitExisting(t.Context(), "absent"); found || err != nil || len(p.pending) != 1 {
+		t.Fatalf("read-ahead must not start a missing predecessor, found=%v err=%v", found, err)
+	}
+}
 
 // prepFixture は Java の原文順と同じ順序の準備済みハッシュを持つテスト計画を返す。
 func prepFixture(ready bool) *fixtureStore {

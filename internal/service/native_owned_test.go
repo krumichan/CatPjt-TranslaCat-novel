@@ -26,9 +26,12 @@ const ownedTestS3Access = "novelfixtureaccess"
 const ownedTestS3Secret = "synthetic-local-s3-secret-only"
 const ownedTestS3Bucket = "novel-fixture"
 
-// TestNovelHTMLContract は Spring の selector、UTF-16 range、タグ除外とページ境界を固定する。
+// TestNovelHTMLContract は二つのサイトの合成 HTML から、旧 Spring が保持する原文・UTF-16 ルビ・回 ID と前後の境界を再現できるかを確認する。
+// 要求と違う canonical URL は原文として受け付けないことも検証する。
 func TestNovelHTMLContract(t *testing.T) {
 	syos, kaku := ownedHTMLFixtures(t)
+
+	// なろうの固定 DOM で公開本文と回の前後リンク、補助平面文字を含むルビの範囲を確かめる。
 	ep, _ := parseEpisode("syosyetu/n8080zz/2")
 	source, err := parseNovelHTML(ep, syos)
 	if err != nil || len(source.Paragraphs) != 2 || source.Previous == nil || *source.Previous != "1" || source.Next == nil || *source.Next != "3" {
@@ -40,6 +43,8 @@ func TestNovelHTMLContract(t *testing.T) {
 	if source.Paragraphs[1].Text != "<原文>\n次へ。" || !segmentNativeSource(ep, &source) {
 		t.Fatal("escaped source, newline or immutable revision changed")
 	}
+
+	// カクヨムの長い ID を文字列として保ち、別 ID の canonical は拒否されるか確かめる。
 	ep, _ = parseEpisode("kakuyomu/900719925474099300100/900719925474099300101")
 	source, err = parseNovelHTML(ep, kaku)
 	if err != nil || source.Previous != nil || source.Next == nil || *source.Next != "900719925474099300102" ||
@@ -52,7 +57,7 @@ func TestNovelHTMLContract(t *testing.T) {
 	}
 }
 
-// ownedHTMLFixtures は公開ページと同じ DOM の合成入力だけを読み込む。
+// ownedHTMLFixtures は二つのサイトの DOM を再現したローカルの固定入力を返す。ファイルが読めない場合はテストを失敗させる。
 func ownedHTMLFixtures(t *testing.T) ([]byte, []byte) {
 	t.Helper()
 	syos, err := os.ReadFile("testdata/native-syosyetu-episode.html")
@@ -66,7 +71,7 @@ func ownedHTMLFixtures(t *testing.T) ([]byte, []byte) {
 	return syos, kaku
 }
 
-// ownedTestWAV は RIFF PCM16 の短い合成サンプルを生成する。
+// ownedTestWAV はローカル応答用の短い 24kHz モノラル PCM16 の RIFF ファイルを生成する。外部音声合成には接続しない。
 func ownedTestWAV() []byte {
 	const frames = 2400
 	data := make([]byte, 44+2*frames)
@@ -80,6 +85,8 @@ func ownedTestWAV() []byte {
 	binary.LittleEndian.PutUint32(data[28:], 48000)
 	binary.LittleEndian.PutUint16(data[32:], 2)
 	binary.LittleEndian.PutUint16(data[34:], 16)
+
+	// PCM 設定の後に実データ長を記録し、ヘッダーと一致する無音のフレームを使う。
 	copy(data[36:], "data")
 	binary.LittleEndian.PutUint32(data[40:], frames*2)
 	return data
@@ -155,7 +162,8 @@ func TestNovelOwnedFeaturesWithoutCore(t *testing.T) {
 		}
 	}))
 	defer dependency.Close()
-	origin, stop := launchNativeFixture(t, ctx, bin, dsn, "", dependency.URL, dependency.URL, dependency.URL,
+	// 個人 WAV 互換経路を選ぶ。共有 Opus の合成と公開は独立したフィクスチャで検証する。
+	origin, stop := launchNativeFixture(t, ctx, bin, dsn, "", dependency.URL, dependency.URL, "",
 		"NOVEL_NATIVE_SYOSYETU_HTML_ORIGIN="+dependency.URL, "NOVEL_NATIVE_KAKUYOMU_HTML_ORIGIN="+dependency.URL,
 		"NOVEL_NATIVE_RUBY_URL="+dependency.URL, "NOVEL_NATIVE_RUBY_TOKEN="+ownedTestRubyToken,
 		"NOVEL_NATIVE_WAV_URL="+dependency.URL, "NOVEL_NATIVE_WAV_TOKEN="+ownedTestWAVToken,
@@ -294,7 +302,8 @@ func TestNovelOwnedFeaturesWithoutCore(t *testing.T) {
 	t.Logf("owned_elapsed_ms=%d catalog_source=%d model=%d personal_wav=%d deleted_objects=%d", time.Since(started).Milliseconds(), plans.Load(), modelCalls.Load(), wavCalls.Load(), len(keys))
 }
 
-// serveOwnedRuby は補完と衝突トークンを返し、出典の発音と表示の独立性を固定する。
+// serveOwnedRuby は固定されたテスト入力に対し、ルビの補完値と既存ルビに衝突する値を同時に返す。
+// 出典自身のルビが後処理で上書きされないことを確認するためのアダプター。
 func serveOwnedRuby(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Items []novelRubyLine `json:"items"`
@@ -312,7 +321,8 @@ func serveOwnedRuby(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"items": result})
 }
 
-// ownedWarmLoad は四並列のローカル reader 応答を計測し、合成を呼ばないことを確認する。
+// ownedWarmLoad は準備済みの reader に 64 回を四並列で要求し、失敗件数と配信待ち時間を確認する。
+// 与えられた合成呼び出し数が一件でも増えればキャッシュ読み取りの回帰として扱う。
 func ownedWarmLoad(t *testing.T, ctx context.Context, client *http.Client, origin, reader, auth string, before int32, calls *atomic.Int32) {
 	t.Helper()
 	durations := make([]time.Duration, 64)
@@ -343,6 +353,8 @@ func ownedWarmLoad(t *testing.T, ctx context.Context, client *http.Client, origi
 			}
 		})
 	}
+
+	// 全ワーカーが終了してから、成功数と追加合成がないことを確認して計測値を並べる。
 	group.Wait()
 	if failures.Load() != 0 || calls.Load() != before {
 		t.Fatalf("warm load failures=%d or unexpected WAV calls=%d", failures.Load(), calls.Load()-before)
@@ -351,7 +363,8 @@ func ownedWarmLoad(t *testing.T, ctx context.Context, client *http.Client, origi
 	t.Logf("warm_reader_requests=64 concurrency=4 elapsed_ms=%d median_us=%d p95_us=%d", time.Since(started).Milliseconds(), durations[31].Microseconds(), durations[60].Microseconds())
 }
 
-// ownedBucket は署名誤りが拒否される実 S3 に一時バケットを作る。
+// ownedBucket は隔離した S3 互換サービスにテスト用バケットを作成し、受け付け可能になるまで待つ。
+// 有効な署名で作成した後、誤った資格の取得要求が 403 になることも検証する。
 func ownedBucket(t *testing.T, ctx context.Context, store *nativeS3) {
 	t.Helper()
 	for range 50 {
@@ -378,7 +391,8 @@ func ownedBucket(t *testing.T, ctx context.Context, store *nativeS3) {
 	t.Fatal("local S3 bucket is not available")
 }
 
-// serveOwnedWAV は依存資格とリクエストを模擬し、実音声エンジンにアクセスしない。
+// serveOwnedWAV は合成 WAV と音声プロファイルを持つローカルのテスト応答を返す。
+// プロファイル照会とは別に、合成音を返した回数だけをカウンターに記録する。
 func serveOwnedWAV(w http.ResponseWriter, r *http.Request, wav []byte, calls *atomic.Int32) {
 	if r.Header.Get("Authorization") != "Bearer "+ownedTestWAVToken {
 		http.Error(w, "wrong WAV authority", 401)
@@ -393,11 +407,13 @@ func serveOwnedWAV(w http.ResponseWriter, r *http.Request, wav []byte, calls *at
 		_ = json.NewEncoder(w).Encode(profile)
 		return
 	}
+
+	// プロファイル照会は生成ではないため、WAV を返す分岐だけを計上する。
 	calls.Add(1)
 	_ = json.NewEncoder(w).Encode(map[string]any{"contentType": "audio/wav", "audioBase64": wav})
 }
 
-// ownedSnapshotField は公開 snapshot の文字列 ID と状態を取り出す。
+// ownedSnapshotField は公開 JSON の指定フィールドを文字列として返す。JSON が不正ならテスト失敗、文字列がなければ空文字を返す。
 func ownedSnapshotField(t *testing.T, data []byte, field string) string {
 	t.Helper()
 	var values map[string]any
@@ -408,7 +424,8 @@ func ownedSnapshotField(t *testing.T, data []byte, field string) string {
 	return value
 }
 
-// ownedPoll は API で観測可能な状態になるまで短い間隔で確認する。
+// ownedPoll はローカル API が期待する状態を返すまで一定回数待ち、到達した応答を返す。
+// 到達しなければ最後に観測した本文を付けてテストを失敗させる。
 func ownedPoll(t *testing.T, request func() nativeResponse, state string) nativeResponse {
 	t.Helper()
 	var result nativeResponse

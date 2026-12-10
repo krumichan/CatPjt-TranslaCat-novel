@@ -14,11 +14,14 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 
+	"translacat/novel/internal/adapters/mysqlglossary"
 	"translacat/novel/internal/service"
 )
 
-// main は設定済みの依存先を使って HTTP サービスを起動する。
+// main はプロセスの割り込みを終了要求として HTTP サービスに伝える。
+// 起動または終了処理に失敗したときはエラーをログに記録し、失敗コードで終了する。
 func main() {
+	// 依存先を開く前に終了シグナルを監視する。サービスと同じコンテキストを最後まで使う。
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := run(ctx); err != nil {
@@ -26,7 +29,9 @@ func main() {
 	}
 }
 
-// run は接続を停止した後、処理中のリクエストに終了時間を与える。
+// run は互換または独立モードの設定を検証して HTTP サービスを起動する。
+// ctx の取り消しで待ち受けを閉じ、処理中の要求を待つ時間を 10 秒に限る。
+// 依存先の構成、待ち受け、または終了処理に失敗した場合はそのエラーを返す。
 func run(ctx context.Context) error {
 	config := service.Config{
 		BEURL:          os.Getenv("NOVEL_COMPAT_BE_URL"),
@@ -36,6 +41,8 @@ func run(ctx context.Context) error {
 		FFmpegPath:     os.Getenv("NOVEL_FFMPEG_PATH"),
 		InternalSecret: os.Getenv("NOVEL_INTERNAL_JWT_SECRET_BASE64"),
 	}
+
+	// 独立モードでは DB を必須とする。依存先が足りない状態で HTTP を公開しない。
 	nativeMode := os.Getenv("NOVEL_NATIVE_ENABLED") == "true"
 	dsn := os.Getenv("NOVEL_DATABASE_DSN")
 	if nativeMode && dsn == "" {
@@ -65,9 +72,11 @@ func run(ctx context.Context) error {
 				}
 			}
 		} else {
-			config.Glossaries = service.SQLGlossary{DB: db}
+			config.Glossaries = mysqlglossary.Reader{DB: db}
 		}
 	}
+
+	// 依存と公開経路を確定してからリスナーを作り、無効な構成で接続を受けないようにする。
 	app, err := service.New(ctx, config)
 	if err != nil {
 		return err
@@ -89,6 +98,8 @@ func run(ctx context.Context) error {
 		return err
 	case <-ctx.Done():
 	}
+
+	// 元の ctx は取り消し済みなので、進行中の要求を待つ時間専用のコンテキストを作る。
 	shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := server.Shutdown(shutdown); err != nil {
@@ -100,12 +111,15 @@ func run(ctx context.Context) error {
 	return nil
 }
 
-// openDatabase は Novel 専用 MySQL/TiDB 接続を準備する。起動時に DDL を実行しない。
+// openDatabase は専用 DB 名がある DSN を検証し、タイムアウトとサイズを制限したプールを返す。
+// 呼び出し元はプールを閉じる。ここでは接続確認や DDL の適用は行わない。
 func openDatabase(dsn string) (*sql.DB, error) {
 	config, err := mysql.ParseDSN(dsn)
 	if err != nil || config.DBName == "" {
 		return nil, errors.New("NOVEL_DATABASE_DSN must name a Novel database")
 	}
+
+	// コネクターの構築より先に時間制限を設定し、実接続が未設定の既定値を使わないようにする。
 	config.Timeout = 2 * time.Second
 	config.ReadTimeout = 3 * time.Second
 	config.WriteTimeout = 3 * time.Second
@@ -113,6 +127,8 @@ func openDatabase(dsn string) (*sql.DB, error) {
 	if err != nil {
 		return nil, errors.New("NOVEL_DATABASE_DSN has an invalid connector configuration")
 	}
+
+	// コネクターをプールとして公開し、同時に保持する接続数と寿命を設定する。
 	db := sql.OpenDB(connector)
 	db.SetMaxOpenConns(12)
 	db.SetMaxIdleConns(4)

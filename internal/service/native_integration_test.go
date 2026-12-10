@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"translacat/novel/internal/narration"
 )
 
 type nativeBaseline struct {
@@ -32,7 +33,7 @@ type nativeBaseline struct {
 	Errors     map[string]string `json:"errors"`
 }
 
-// readNativeBaseline は最新 Spring の読み取りと identity から固定した入力を取得する。
+// readNativeBaseline は Spring から固定した公開の原文・モデル識別を読み込む。原文契約を満たさないデータは検証に使えないためテストを終了する。
 func readNativeBaseline(t *testing.T) nativeBaseline {
 	t.Helper()
 	data, err := os.ReadFile("testdata/native-spring-reader.json")
@@ -46,7 +47,8 @@ func readNativeBaseline(t *testing.T) nativeBaseline {
 	return fixture
 }
 
-// TestNativeSpringIdentity は長い ID、Ruby、Spring のキャッシュ材料を固定する。
+// TestNativeSpringIdentity は長い不透明 ID、ルビ、文字数、翻訳と音声のキャッシュキーが旧 Spring と一致することを検証する。
+// 原文だけの reader が、未翻訳の状態と既存セグメントを返すことも確認する。
 func TestNativeSpringIdentity(t *testing.T) {
 	fixture := readNativeBaseline(t)
 	ep, ok := parseEpisode(fixture.Platform + "/" + fixture.Work + "/" + fixture.Episode)
@@ -59,6 +61,8 @@ func TestNativeSpringIdentity(t *testing.T) {
 	if storyLength(" \ufeff\t") != 0 || storyLength(" 猫 ") != 3 {
 		t.Fatal("Spring space semantics changed")
 	}
+
+	// 原文の互換性が成立してから、利用者ごとのキーと共有キーを同じ材料で比較する。
 	n := nativeNovel{model: fixture.Model, fingerprint: hash("novel-plan-v1|0|2|LEGACY|CURRENT|8192|fixture-model|legacy|none|8192|standard")}
 	cache, shared := n.translationKeys(ep, fixture.Source, "ko", "empty-v1", 73)
 	legacy := fixture.Platform + ":" + fixture.Work + ":" + fixture.Episode + "|" + fixture.Source.Revision +
@@ -66,6 +70,8 @@ func TestNativeSpringIdentity(t *testing.T) {
 	if cache != hash(legacy) || shared != hash("shared-translation-v1|"+strings.Replace(legacy, "|73|", "|", 1)) {
 		t.Fatal("Spring translation cache key changed")
 	}
+
+	// 同じ原文から旧オブジェクトキーが得られ、作業を開始していなくても reader が原文を返すか確認する。
 	items := nativeParts(ep, fixture.Source, fixtureVoice)
 	prior := "kakuyomu:900719925474099300100:900719925474099300101|shared-audio|ja|0|" +
 		hash("猫が鳴いた。") + "|qwen-prepared-01-v1|qwen3-tts-0.6b-base-int4|opus-24k-v1"
@@ -111,7 +117,7 @@ func TestNativeNovelWithoutCore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if length, valid := strictOpusDuration(opus); !valid || length < 0.25 {
+	if length, valid := narration.OpusDuration(opus); !valid || length < 0.25 {
 		t.Fatal("known Spring Opus fixture rejected")
 	}
 
@@ -198,26 +204,48 @@ func TestNativeNovelWithoutCore(t *testing.T) {
 		t.Fatalf("source=%d model=%d", sourceCalls.Load(), modelCalls.Load())
 	}
 
-	// 発行前に再生できず、CRC の壊れたファイルも確定できないことを確認する。
+	// 未準備の先頭を再生する前に、壊れた Opus が永続資産として確定されないことを確認する。
 	firstID := fixture.Source.Segments[0].ID
-	data := map[string]any{"revision": fixture.Source.Revision, "segmentId": firstID, "language": "ja", "partIndex": 0, "voice": fixtureVoice}
-	assert(call("POST", address+"/audio", auth, data), 409, fixture.Errors["unpublished"])
+	data := map[string]any{"revision": fixture.Source.Revision, "segmentId": firstID,
+		"language": "ja", "partIndex": 0, "voice": fixtureVoice, "bufferMs": 450}
 	key := "/internal/v1/novel-audio/prepare/" + fixture.Platform + "/" + fixture.Work + "/" + fixture.Episode
 	prepare := map[string]any{"revision": fixture.Source.Revision, "voice": fixtureVoice, "lookAhead": 1, "bufferMs": 450}
 	assert(call("PUT", admin, auth, map[string]any{"revision": fixture.Source.Revision, "voice": fixtureVoice, "segmentId": firstID,
 		"partIndex": 0, "textSha256": hash("猫が鳴いた。"), "audioBase64": "ZGF0YQ==", "contentType": "audio/ogg"}), 422, fixture.Errors["corruptOpus"])
-	assert(call("POST", key, auth, prepare), 200, "")
-	assert(call("POST", address+"/audio", auth, data), 409, fixture.Errors["unpublished"])
-	assert(call("PUT", admin+"/publication?revision="+fixture.Source.Revision+"&voice="+fixtureVoice, auth, nil), 200, "")
+
+	// 現行のオンデマンド再生は最初の区間を生成し、先読みは保存済みの区間を再合成せずに後続を準備する。
 	played := call("POST", address+"/audio", auth, data)
 	assert(played, 200, "")
 	var audio struct {
-		Audio  []byte `json:"audioBase64"`
-		Format string `json:"contentType"`
+		Audio       []byte `json:"audioBase64"`
+		Format      string `json:"contentType"`
+		Disposition string `json:"cacheDisposition"`
+		Fresh       bool   `json:"freshSynthesis"`
 	}
-	if json.Unmarshal(played.body, &audio) != nil || audio.Format != "audio/ogg" || !bytes.Equal(audio.Audio, opus) {
-		t.Fatal("published audio differed")
+	if json.Unmarshal(played.body, &audio) != nil || audio.Format != "audio/ogg" ||
+		audio.Disposition != "GENERATED" || !audio.Fresh || !bytes.Equal(audio.Audio, opus) || calls.Load() != 1 {
+		t.Fatal("cold playback did not generate the first part once")
 	}
+
+	// 先頭の保存を確認してから後続を合成し、既存キャッシュの再準備では追加合成しない。
+	ahead := map[string]any{"revision": fixture.Source.Revision, "segmentId": fixture.Source.Segments[1].ID,
+		"language": "ja", "partIndex": 0, "voice": fixtureVoice, "bufferMs": 450, "afterSegmentId": firstID}
+	next := call("POST", address+"/audio", auth, ahead)
+	assert(next, 200, "")
+	if !strings.Contains(string(next.body), "\"predecessorWaitMs\"") || calls.Load() != 2 {
+		t.Fatal("read-ahead did not confirm the predecessor before generating the next part")
+	}
+	assert(call("POST", key, auth, prepare), 200, "")
+	assert(call("PUT", admin+"/publication?revision="+fixture.Source.Revision+"&voice="+fixtureVoice, auth, nil), 200, "")
+	warm := call("POST", address+"/audio", auth, data)
+	assert(warm, 200, "")
+	audio.Fresh = false
+	if json.Unmarshal(warm.body, &audio) != nil || audio.Disposition != "shared-hit" ||
+		audio.Fresh || !bytes.Equal(audio.Audio, opus) {
+		t.Fatal("published playback missed the shared cache")
+	}
+
+	// 旧 Spring のオブジェクトキーとバイト列を保持し、再準備で新しい合成を増やさない。
 	ep, _ := parseEpisode(fixture.Platform + "/" + fixture.Work + "/" + fixture.Episode)
 	part := nativeParts(ep, fixture.Source, fixtureVoice)[0]
 	object := "novel/audio/v1/" + part.Identity + "/1.ogg"
@@ -234,8 +262,6 @@ func TestNativeNovelWithoutCore(t *testing.T) {
 	if err = os.Remove(filepath.Join(store, filepath.FromSlash(object))); err != nil {
 		t.Fatal(err)
 	}
-	assert(call("POST", address+"/audio", auth, data), 409, fixture.Errors["unpublished"])
-	assert(call("POST", key, auth, prepare), 200, "")
 	assert(call("POST", address+"/audio", auth, data), 200, "")
 	recovered := "novel/audio/v1/" + part.Identity + "/2.ogg"
 	if _, err = os.Stat(filepath.Join(store, filepath.FromSlash(recovered))); err != nil || calls.Load() != 2 {
@@ -253,7 +279,8 @@ func TestNativeNovelWithoutCore(t *testing.T) {
 	t.Logf("source_mock_calls=%d translation_mock_calls=%d tts_mock_provider_calls=%d warm_additional_calls=0", sourceCalls.Load(), modelCalls.Load(), calls.Load())
 }
 
-// migrateNativeFixture は本番設定に触れず、Job が所有する空の schema にだけ DDL を実行する。
+// migrateNativeFixture は Job 専用の空のテスト DB に、基礎スキーマから追加機能の順に DDL を適用する。
+// 指定した移行ファイルが欠落するか文の実行に失敗した場合はそこでテストを終了する。
 func migrateNativeFixture(t *testing.T, ctx context.Context, db *sql.DB) {
 	t.Helper()
 	for _, name := range []string{os.Getenv("NOVEL_NATIVE_TEST_DDL"), filepath.Join(filepath.Dir(os.Getenv("NOVEL_NATIVE_TEST_DDL")), "002_novel_owned_features.sql")} {
@@ -272,7 +299,8 @@ func migrateNativeFixture(t *testing.T, ctx context.Context, db *sql.DB) {
 	}
 }
 
-// requestNative は HTTP 本体を限定して、公開 body と管理者向けエラーを区別する。
+// requestNative は指定期限つきでローカルのテスト HTTP リクエストを送り、状態コード、公開コード、本文を返す。
+// 応答のサイズと JSON 構造を確認する。異なる応答形式を区別できない場合はテストを終了する。
 func requestNative(t *testing.T, ctx context.Context, client *http.Client, origin, method, path, token string, input any) nativeResponse {
 	t.Helper()
 	var raw []byte
@@ -289,6 +317,8 @@ func requestNative(t *testing.T, ctx context.Context, client *http.Client, origi
 	if input != nil {
 		request.Header.Set("Content-Type", "application/json")
 	}
+
+	// 必要な認証と形式を設定してから送信し、応答の全体を無制限に読み込まない。
 	res, err := client.Do(request)
 	if err != nil {
 		t.Fatal(err)
@@ -305,6 +335,8 @@ func requestNative(t *testing.T, ctx context.Context, client *http.Client, origi
 	if json.Unmarshal(raw, &envelope) != nil {
 		t.Fatalf("invalid response: %d %s", res.StatusCode, raw)
 	}
+
+	// envelope 内の業務エラーと、公開ルートが直接返すエラーの位置を区別する。
 	if envelope.Body != nil {
 		var problem struct {
 			Code string `json:"code"`
@@ -322,7 +354,7 @@ type fixtureJobSnapshot struct {
 	State string `json:"state"`
 }
 
-// nativeJobSnapshot は通常ルートが返したジョブ ID と状態を取得する。
+// nativeJobSnapshot は公開 JSON から ID を持つジョブを読み取る。応答を解釈できない場合はテストを失敗させる。
 func nativeJobSnapshot(t *testing.T, data []byte) fixtureJobSnapshot {
 	t.Helper()
 	var job fixtureJobSnapshot
@@ -332,7 +364,8 @@ func nativeJobSnapshot(t *testing.T, data []byte) fixtureJobSnapshot {
 	return job
 }
 
-// pollNative は永続状態が有限時間で期待した終端へ遷移することを確認する。
+// pollNative は同じジョブを短い間隔で読み直し、HTTP 200 と要求した状態の両方を確認するまで待つ。
+// 期限を超えた場合は直前の応答を失敗時の診断に使う。
 func pollNative(t *testing.T, ctx context.Context, request func() nativeResponse, state string) {
 	t.Helper()
 	for {
@@ -349,7 +382,8 @@ func pollNative(t *testing.T, ctx context.Context, request func() nativeResponse
 	}
 }
 
-// launchNativeFixture は Spring の接続先を空にしてビルド済みサービスを動かす。
+// launchNativeFixture は指定の隔離 DB・ストレージと合成アダプターを使ってビルド済みの Novel 実行ファイルを起動する。
+// ヘルスチェックの成功後に URL と複数回呼べる停止関数を返す。ヘルスチェックに達しなければ子プロセスを止めて失敗する。
 func launchNativeFixture(t *testing.T, ctx context.Context, binary, dsn, store, source, model, tts string, extra ...string) (string, func()) {
 	t.Helper()
 	address := os.Getenv("NOVEL_NATIVE_TEST_ADDRESS")
@@ -358,6 +392,8 @@ func launchNativeFixture(t *testing.T, ctx context.Context, binary, dsn, store, 
 	cmd := exec.CommandContext(ctx, binary)
 	cmd.Stdout = &logs
 	cmd.Stderr = &logs
+
+	// 起動前に旧 BE の経路を空にし、テスト用の原文・DB・音声の接続先をセットする。
 	cmd.Env = append(os.Environ(),
 		"GIN_MODE=release", "NOVEL_HTTP_ADDR="+address, "NOVEL_COMPAT_BE_URL=", "NOVEL_COMPAT_INTERNAL_URL=",
 		"NOVEL_NATIVE_ENABLED=true", "NOVEL_DATABASE_DSN="+dsn,
@@ -380,6 +416,8 @@ func launchNativeFixture(t *testing.T, ctx context.Context, binary, dsn, store, 
 			t.Log(logs.String())
 		}
 	}()
+
+	// テスト要求を始める前に対象プロセスのヘルスを確認し、起動失敗は defer で後始末する。
 	client := http.Client{Timeout: time.Second}
 	for attempt := 0; attempt < 90; attempt++ {
 		r, err := client.Get(origin + "/healthz")
@@ -400,7 +438,8 @@ func launchNativeFixture(t *testing.T, ctx context.Context, binary, dsn, store, 
 	return "", func() {}
 }
 
-// nativeFixtureSource は Spring 互換の原文・目録を専用トークンで提供する。
+// nativeFixtureSource は固定した作業の原文・ランキング・作品情報を返すローカルアダプターを起動し、成功した照会の回数を増やす。
+// 原文取得用の認証だけを許可し、利用者 Cookie を転送した要求は拒否する。呼び出し側でサーバーを閉じる。
 func nativeFixtureSource(t *testing.T, f nativeBaseline, calls *atomic.Int32) *httptest.Server {
 	t.Helper()
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -408,6 +447,8 @@ func nativeFixtureSource(t *testing.T, f nativeBaseline, calls *atomic.Int32) *h
 			http.Error(w, "wrong source authority", 401)
 			return
 		}
+
+		// 正しいアダプター資格を確認した要求だけを数え、固定データから該当経路を返す。
 		calls.Add(1)
 		switch r.URL.Path {
 		case "/v1/novel-source/" + f.Platform + "/genres":
@@ -430,7 +471,8 @@ func nativeFixtureSource(t *testing.T, f nativeBaseline, calls *atomic.Int32) *h
 	}))
 }
 
-// nativeFixtureModel は故障と正しい ID 付き翻訳を交互に供給する。
+// nativeFixtureModel は指定の形式と認証を確認し、入力されたセグメント ID を保持した翻訳を返す合成アダプターを作る。
+// 故障フラグが立っていれば次の有効な要求を 503 にしてフラグを消費する。
 func nativeFixtureModel(t *testing.T, calls *atomic.Int32, fail *atomic.Bool) *httptest.Server {
 	t.Helper()
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -440,6 +482,8 @@ func nativeFixtureModel(t *testing.T, calls *atomic.Int32, fail *atomic.Bool) *h
 			http.Error(w, "invalid model input", 400)
 			return
 		}
+
+		// 無効な入力は故障フラグを消費しないよう、有効な入力を検証した後で故障を注入する。
 		calls.Add(1)
 		if fail.Swap(false) {
 			http.Error(w, "mock failure", 503)
@@ -457,7 +501,8 @@ func nativeFixtureModel(t *testing.T, calls *atomic.Int32, fail *atomic.Bool) *h
 	}))
 }
 
-// nativeFixtureTTS は TTS の冪等受付、状態、音声取得を再現する。
+// nativeFixtureTTS は合成音を返すローカル TTS を起動し、初めて受理した冪等キーの件数を追跡する。
+// 受付、状態と音声取得の経路を再現する。呼び出し側がサーバーの終了を管理する。
 func nativeFixtureTTS(t *testing.T, opus []byte) (*httptest.Server, *atomic.Int32) {
 	t.Helper()
 	jobs := map[string]bool{}
@@ -474,13 +519,20 @@ func nativeFixtureTTS(t *testing.T, opus []byte) (*httptest.Server, *atomic.Int3
 				http.Error(w, "invalid TTS request", 400)
 				return
 			}
+
+			// 同一キーの並行受付でも初回だけを TTS の新規作業として数える。
 			id := hash(r.Header.Get("Idempotency-Key"))[:32]
 			lock.Lock()
-			if !jobs[id] {
+			exists := jobs[id]
+			if !exists {
 				calls.Add(1)
 				jobs[id] = true
 			}
 			lock.Unlock()
+			if exists {
+				_ = json.NewEncoder(w).Encode(ttsJob{ID: id, State: "succeeded", Format: "opus"})
+				return
+			}
 			w.WriteHeader(202)
 			_ = json.NewEncoder(w).Encode(ttsJob{ID: id, State: "queued", Format: "opus"})
 			return
@@ -499,6 +551,7 @@ func nativeFixtureTTS(t *testing.T, opus []byte) (*httptest.Server, *atomic.Int3
 			_, _ = io.Copy(w, bytes.NewReader(opus))
 			return
 		}
-		_ = json.NewEncoder(w).Encode(ttsJob{ID: id, State: "succeeded", Format: "opus"})
+		cacheHit := false
+		_ = json.NewEncoder(w).Encode(ttsJob{ID: id, State: "succeeded", Format: "opus", CacheHit: &cacheHit})
 	})), &calls
 }
