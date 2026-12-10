@@ -20,10 +20,12 @@ class QualityN1ProfileTest {
     private static final String IDENTITY = "gpt-6.1-sol|sol-6.1-low-v1|2026-10-04.1|low|32768|default";
     private static final String FINGERPRINT = "3fae80d8b6d0f296ab5ea320a7fb79f539c95e11b5a306b48a7fcc29c4f8bb27";
 
+    // 제품의 프로필 바인딩을 시험할 Spring 컨텍스트를 만든다. 작업자 설정과 키가 영향을 주지 않게 한다.
     private ApplicationContextRunner runner() {
         // 준비: 실제 Spring 설정 파일을 읽되 작업자 환경의 키나 외부 설정은 가져오지 않는다.
         return new ApplicationContextRunner()
                 .withInitializer(context -> {
+                    // 설정 파일을 불러오기 전에 프로세스 환경과 시스템 속성을 제거해 결과가 실행 호스트에 따라 달라지지 않게 한다.
                     context.getEnvironment().getPropertySources().remove("systemEnvironment");
                     context.getEnvironment().getPropertySources().remove("systemProperties");
                     new ConfigDataApplicationContextInitializer().initialize(context);
@@ -31,6 +33,7 @@ class QualityN1ProfileTest {
                 .withUserConfiguration(ProfileBeans.class);
     }
 
+    // 제품 N1 프로필을 활성화해 고정 실행 지문·번역 정책과 한 청크 계획이 원문 길이와 관계없이 적용되는지 확인한다.
     @Test
     void namedProfileBindsRealAiIdentityPlannerAndExistingFixedFingerprint() {
         runner().withPropertyValues("spring.profiles.active=novel-quality-n1").run(context -> {
@@ -55,7 +58,7 @@ class QualityN1ProfileTest {
             assertThat(context.getEnvironment().getProperty("novel.ai.global-concurrency", Integer.class))
                     .isEqualTo(10);
 
-            // 실행/검증: 실제 planner가 길이와 무관한 N1 요청을 해석하고 원문 ID를 그대로 둔다.
+            // 먼저 프로필 바인딩을 확인했으므로 두 길이의 원문을 같은 계획기에 넣어 지문과 원문 ID가 유지되는지 비교한다.
             for (int repetitions : List.of(10, 350)) {
                 var source = new SentenceSegmenter().segment(new EpisodeKey("syosyetu", "n2604qf", "1"), "設定検証",
                         List.of("朝の川沿いを歩きながら、猫の足音に耳を澄ませた。".repeat(repetitions)), null, null);
@@ -72,6 +75,7 @@ class QualityN1ProfileTest {
         });
     }
 
+    // N1 정책만 선택하면 모델 실행을 켜거나 키, 데이터베이스와 원문 보존 시간을 바꾸지 않는지 확인한다.
     @Test
     void optingIntoPolicyDoesNotEnablePaidCallsOrReplaceSecretsDatabaseAndSourceTtl() {
         runner().withPropertyValues("spring.profiles.active=novel-quality-n1").run(context -> {
@@ -83,7 +87,7 @@ class QualityN1ProfileTest {
                     .isEqualTo("jdbc:h2:file:./data/novel;DB_CLOSE_ON_EXIT=FALSE");
             assertThat(environment.getProperty("novel.source.ttl-seconds", Integer.class)).isEqualTo(600);
 
-            // 검증: 실제 adapter도 기본값 그대로 외부 실행 전에 차단한다.
+            // 비활성 값이 바인딩됐는지 먼저 확인한 뒤 실제 어댑터 호출도 외부 전송 전에 거부되는지 검증한다.
             var source = new SentenceSegmenter().segment(
                     new EpisodeKey("syosyetu", "n2604qf", "1"), "題", List.of("猫が歩いた。"), null, null);
             assertThatThrownBy(()
@@ -93,6 +97,7 @@ class QualityN1ProfileTest {
         });
     }
 
+    // 프로필을 지정하지 않은 제품 설정이 기본 모델, 기한, 지문과 비활성 모델 실행 상태를 유지하는지 확인한다.
     @Test
     void defaultConfigurationKeepsLegacyPolicyAndCacheIdentity() {
         runner().run(context -> {
@@ -102,6 +107,8 @@ class QualityN1ProfileTest {
             assertThat(ai.model()).isEqualTo("gpt-5.6-luna");
             assertThat(ai.maxOutputTokens()).isEqualTo(8192);
             assertThat(context.getBean(NovelAiProfile.class).id()).isEmpty();
+
+            // 모델과 프로필을 확인한 뒤 그 실행 식별자로 기준 옵션을 만들어 캐시 지문까지 비교한다.
             assertThat(options).isEqualTo(TranslationOptions.baseline(ai.executionIdentity()));
             assertThat(options.fingerprint())
                     .isEqualTo(TranslationOptions.baseline(ai.executionIdentity()).fingerprint());
@@ -114,6 +121,7 @@ class QualityN1ProfileTest {
     @Configuration(proxyBeanMethods = false)
     @Import({NovelExecutionSettings.class, NovelAiProfile.class, OpenAiExecutionAdapter.class})
     static class ProfileBeans {
+        // 실제 실행 어댑터 설정을 만들 때 사용하는 JSON 매퍼를 제공한다.
         @Bean
         ObjectMapper objectMapper() {
             return new ObjectMapper();

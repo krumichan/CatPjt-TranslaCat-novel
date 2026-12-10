@@ -32,6 +32,7 @@ class PersistenceAndJobTest {
     private final EpisodeKey key = new EpisodeKey("syosyetu", "n123aa", "1");
     private final SentenceSegmenter segmenter = new SentenceSegmenter();
 
+    // 테스트마다 별도의 H2에 소설 스키마를 적용해 저장·실행 상태가 다른 케이스로 넘어가지 않게 한다.
     @BeforeEach
     void setup() {
         datasource = new DriverManagerDataSource("jdbc:h2:mem:" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1", "sa", "");
@@ -51,6 +52,7 @@ class PersistenceAndJobTest {
                 new JdbcTemplate(datasource), new DataSourceTransactionManager(datasource), new ObjectMapper());
     }
 
+    // 모든 문장이 표시돼도 공급자의 최종 응답을 확인하기 전에는 작업을 SUCCEEDED로 확정하지 않는다.
     @Test
     void allVisibleSentencesRemainPartialUntilWholeProviderResponseIsVerified() {
         SourceEpisode source = save("猫。犬。");
@@ -60,11 +62,14 @@ class PersistenceAndJobTest {
         for (var segment : source.segments()) {
             assertThat(store.merge(owner, Map.of(segment.id(), "번역"), Map.of(), 0, 0)).isTrue();
         }
+
+        // 모든 문장을 먼저 병합한 뒤 최종 응답 검증을 주지 않은 호출로 종료 상태를 따로 확인한다.
         store.finish(owner, source, false);
         assertThat(store.byCache(cache).orElseThrow().state()).isEqualTo("PARTIAL");
         assertThat(store.byCache(cache).orElseThrow().results()).hasSize(source.segments().size());
     }
 
+    // 두 저장소가 동시에 요청해도 작업과 실행권은 하나로 합치고, 재시작 뒤 만료 리스의 응답이 새 소유자를 덮지 않게 한다.
     @Test
     void twoRepositoryInstancesCoalesceAndFenceLateOwnersAcrossRestart() throws Exception {
         // 준비
@@ -111,6 +116,7 @@ class PersistenceAndJobTest {
         assertThat(newStore().revision(key, source.revision())).isEqualTo(source);
     }
 
+    // 이전 수집이 늦게 돌아와도 최신 원문을 유지하며, 구 리비전의 번역은 취소하고 과거 원문은 조회할 수 있어야 한다.
     @Test
     void staleSourceCannotOverwriteCurrentOrStoreLateTranslation() {
         // 준비
@@ -132,6 +138,7 @@ class PersistenceAndJobTest {
         assertThat(store.revision(key, old.revision())).isEqualTo(old);
     }
 
+    // 동일 시각의 후발 결과로 최신 원문을 덮지 않으며, 본문이 같은 메타데이터 갱신은 과거 불변 리비전과 구분해 저장한다.
     @Test
     void sameTimestampCannotRegressSourceAndMetadataRefreshDoesNotDropOrRetranslateBody() {
         // 준비
@@ -153,6 +160,7 @@ class PersistenceAndJobTest {
         assertThat(store.revision(key, next.revision())).isEqualTo(next);
     }
 
+    // 사용자·작품별 용어집 버전으로 현재 작업을 구분하고, 기존 번역 기록과 같은 용어의 재저장에는 불필요한 변경을 가하지 않는다.
     @Test
     void glossaryIsActorAndWorkScopedVersionedAndCannotExposeStalePolicyJobs() throws Exception {
         // 준비
@@ -185,6 +193,7 @@ class PersistenceAndJobTest {
         assertThat(await(query, after.jobId()).state()).isEqualTo("SUCCEEDED");
     }
 
+    // 리스 만료를 상태 조회에서 경계로 삼고, 늦은 응답을 막으면서 명시 재시도에서 이미 확정된 문장을 재사용한다.
     @Test
     void statusAfterCrashExpiresLeaseAndManualRetryKeepsPriorSuccess() {
         // 준비
@@ -207,6 +216,7 @@ class PersistenceAndJobTest {
         assertThat(replacement.results()).containsEntry(source.segments().getFirst().id(), "고양이");
     }
 
+    // 동시 요청과 따뜻한 읽기가 같은 음성 식별자를 공유해 실제 합성을 한 번만 요청하는지 확인한다.
     @Test
     void audioConcurrentDuplicateAndWarmRequestsSynthesizeOnlyOnce() throws Exception {
         // 준비: 여러 실행 스레드가 같은 사용자/원문/음성 key를 동시에 요청한다.
@@ -235,6 +245,7 @@ class PersistenceAndJobTest {
         assertThat(ai.speechCalls.get()).isEqualTo(1);
     }
 
+    // 이미 사용량 한도를 소진한 작업은 시간 초과로 돌려 말하거나 공급자 호출을 다시 시작하지 않는다.
     @Test
     void exhaustedJobCannotBeRestartedOrReportedAsAnotherTimeout() {
         // 준비
@@ -252,6 +263,7 @@ class PersistenceAndJobTest {
         assertThat(ai.calls.get()).isZero();
     }
 
+    // 폐기된 정책의 결과를 과거 데이터로 보존하되 현재 조회에 재사용하지 않고, 새 정책으로 별도 작업을 실행한다.
     @Test
     void retiredExecutionPolicyCacheIsPreservedButNotServedAsCurrentTranslation() throws Exception {
         // 준비: 이전 전송/번역 정책에서 실제 판정된 의미 반전 결과를 과거 작업으로 재현한다.
@@ -279,6 +291,7 @@ class PersistenceAndJobTest {
         assertThat(store.byId(key, retired.id(), 1).results()).containsValue(incorrect);
     }
 
+    // 중복 시작과 저장된 작업의 읽기에서 이미 완료된 번역을 재사용하고 공급자 호출 횟수를 늘리지 않는다.
     @Test
     void warmReadAndDuplicateStartHaveZeroExtraProviderCalls() throws Exception {
         // 준비
@@ -302,6 +315,7 @@ class PersistenceAndJobTest {
         assertThat(store.byId(key, started.jobId(), 1).providerCalls()).isEqualTo(1);
     }
 
+    // 실패 청크의 명시 재시도는 정상 번역을 유지하며, 공급자가 거절한 요청은 자동이나 수동 재시도로 보내지 않는다.
     @Test
     void failureOnlyRetryRetainsSuccessfulChunkAndNeverRetriesRefusal() throws Exception {
         // 준비: 2개 이상의 토큰 청크 중 마지막 청크만 실패한다.
@@ -339,6 +353,7 @@ class PersistenceAndJobTest {
                 .hasMessage("PROVIDER_REFUSAL");
     }
 
+    // 점진 모드의 미검증 부분 결과를 뒤쪽 일부만 재시도해 전체 성공으로 확정하지 않는다.
     @Test
     void progressivePartialCannotBePromotedBySuffixOnlyRetry() {
         SourceEpisode source = save("猫が来た。犬が去った。");
@@ -361,12 +376,15 @@ class PersistenceAndJobTest {
         store.finish(owner, source, false);
 
         assertThat(store.byCache(cache).orElseThrow().state()).isEqualTo("PARTIAL");
+
+        // 진행 중 받아 둔 정상 문장을 보존하되 최종 검증이 없는 초기 실행을 다른 방식으로 마감하지 않는다.
         assertThatThrownBy(() -> commands.start(key, 1, source.revision(), "retry", true))
                 .hasMessage("PROGRESSIVE_PARTIAL_RETRY_UNSUPPORTED");
         assertThat(ai.calls.get()).isZero();
         assertThat(store.byCache(cache).orElseThrow().results()).containsKey(source.segments().getFirst().id());
     }
 
+    // 기한이 지난 실행에서 재시도와 늦은 번역을 막고, 한국어 낭독 요청을 일본어 원문 음성으로 대체하지 않는다.
     @Test
     void deadlineBlocksRetryAndLateResultsAndKoreanAudioNeverFallsBackToSource() throws Exception {
         // 준비
@@ -394,6 +412,7 @@ class PersistenceAndJobTest {
         return store.saveSource(key, source, System.currentTimeMillis());
     }
 
+    // 실제 실행 경로에서 열 개의 동시 슬롯을 쓰고, 계획과 추적의 진단에는 전체 원문을 남기지 않으며 저장 결과를 재사용한다.
     @Test
     void realCommandUsesTenConcurrentCallsAndPersistsPlanTraceWithoutSourceContent() throws Exception {
         var source = save("猫が歩いた。".repeat(20));
@@ -406,6 +425,7 @@ class PersistenceAndJobTest {
             public String speechModel() {
                 return "test-speech";
             }
+            // 동시에 진입한 청크 수를 계측하고 모두 도착할 때까지 기다린 뒤 응답한다.
             public NovelPorts.Translation translate(
                     String id, List<SourceEpisode.Segment> items, List<String> context, long remaining) {
                 calls.incrementAndGet();
@@ -455,6 +475,7 @@ class PersistenceAndJobTest {
         assertThat(calls.get()).isEqualTo(10);
     }
 
+    // 뒤쪽 청크가 먼저 끝난 성공량과 연속 앞부분 진행량을 구분하고, 정책이 바뀌어도 이전 작업의 결과를 유지한다.
     @Test
     void lateChunkAndPrefixProgressAreDistinctAndDifferentPolicyDoesNotDeletePriorJob() throws Exception {
         SourceEpisode source = save("猫。".repeat(10));
@@ -466,6 +487,7 @@ class PersistenceAndJobTest {
             public String speechModel() {
                 return "test-speech";
             }
+            // 첫 청크를 지연시켜 뒤 청크의 저장과 처음부터 이어지는 진행률을 구분할 수 있게 한다.
             public NovelPorts.Translation translate(
                     String id, List<SourceEpisode.Segment> items, List<String> context, long remaining) {
                 if (items.getFirst().order() == 0) {
@@ -506,6 +528,7 @@ class PersistenceAndJobTest {
         assertThat(store.byId(key, started.jobId(), 1).results()).hasSize(10);
     }
 
+    // 취소가 대기 호출과 늦은 결과를 차단하고, 이미 완료한 결과는 뒤늦은 취소로 지워지지 않는다.
     @Test
     void cancellationStopsQueuedCallsFencesLateResultAndKeepsCompletedData() throws Exception {
         SourceEpisode source = save("猫。".repeat(10));
@@ -528,6 +551,8 @@ class PersistenceAndJobTest {
         assertThat(query.status(key, 1, started.jobId()).completedSegments()).isZero();
 
         ai.delayMillis = 0;
+
+        // 늦은 이전 호출이 무시된 것을 확인한 다음 정상 재개와 완료 후 취소 경합을 시험한다.
         commands.start(key, 1, source.revision(), "resume-cancelled", true);
         var completed = await(query, started.jobId());
         assertThat(completed.state()).isEqualTo("SUCCEEDED");
@@ -535,6 +560,7 @@ class PersistenceAndJobTest {
         assertThat(store.byId(key, started.jobId(), 1).results()).hasSize(10);
     }
 
+    // 표시한 문장이 있어도 검증 전에 취소할 수 있으며, 현재 원문이 바뀌면 기존 리비전의 호출 예산을 예약하지 않는다.
     @Test
     void visibleFieldsDoNotWinCancellationBeforeFinalVerificationAndOldRevisionCannotReserve() {
         var source = save("猫。");
@@ -560,6 +586,7 @@ class PersistenceAndJobTest {
                 store, ignored -> { throw new AssertionError("Cached source must not refetch"); }, ai, 600);
     }
 
+    // 최소 내용 검증은 자리표시자만 있는 번역을 현재 결과에서 거부하되, 과거 정책의 기록은 그대로 유지한다.
     @Test
     void minimumContentPolicyNeverCommitsPlaceholderAndDoesNotMutateOldPolicyCache() throws Exception {
         var source = save("鳥が来た。");
@@ -590,6 +617,7 @@ class PersistenceAndJobTest {
         assertThat(await(candidate, changed.jobId()).state()).isEqualTo("SUCCEEDED");
     }
 
+    // 명시 선택한 분할 정책이 다른 정책으로 저장된 원문이나 캐시를 자동으로 바꾸거나 재사용하지 않는지 확인한다.
     @Test
     void segmentationOptInCannotImplicitlyReplaceExistingSourcesOrServeTheirCache() {
         var original = save("「先に行く。すぐ戻る」「待っている」");
@@ -608,6 +636,7 @@ class PersistenceAndJobTest {
         assertThat(ai.calls.get()).isZero();
     }
 
+    // 예약된 로컬 테스트 작업을 정해진 시간 동안 조회하고, 종결 결과가 없으면 테스트를 실패시킨다.
     private ReaderSnapshot await(NovelQueryService query, String jobId) throws Exception {
         long end = System.nanoTime() + Duration.ofSeconds(5).toNanos();
         while (System.nanoTime() < end) {
@@ -635,6 +664,7 @@ class PersistenceAndJobTest {
         public String speechModel() {
             return "test-speech";
         }
+        // 요청 수와 선택한 지연·오류를 적용한 후 각 ID에 예측할 수 있는 응답을 생성하는 테스트 포트다.
         @Override
         public NovelPorts.Translation translate(
                 String traceId, List<SourceEpisode.Segment> items, List<String> context, long remaining) {
@@ -655,6 +685,7 @@ class PersistenceAndJobTest {
             items.forEach(item -> results.put(item.id(), punctuationOnly ? "」" : "번역 " + item.order()));
             return new NovelPorts.Translation(results, "openai", model(), 10, 10);
         }
+        // 합성 요청을 기록하고 겹칠 만큼 잠시 기다린 뒤 표준 테스트 응답을 돌려준다.
         @Override
         public NovelPorts.Speech synthesize(String id, String text, String language, long remaining) {
             speechCalls.incrementAndGet();

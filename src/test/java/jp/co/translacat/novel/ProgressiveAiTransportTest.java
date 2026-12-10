@@ -33,10 +33,12 @@ class ProgressiveAiTransportTest {
             server.stop(0);
     }
 
+    // 최종 결과를 보류한 동안 먼저 검증한 문장이 콜백으로 전달되고, 최종 반환 시 그 값이 정확히 일치하는지 확인한다.
     @Test
     void completedSentenceArrivesBeforeProviderResultAndMatchesFinal() throws Exception {
         CountDownLatch firstReceived = new CountDownLatch(1);
         CountDownLatch releaseFinal = new CountDownLatch(1);
+        // 첫 이벤트를 먼저 내보내고 콜백을 관측할 때까지 마지막 결과를 차단한다.
         start(exchange -> {
             exchange.getRequestBody().readAllBytes();
             exchange.getResponseHeaders().set("Content-Type", "text/event-stream");
@@ -62,6 +64,8 @@ class ProgressiveAiTransportTest {
                                                           if (published.size() == 1)
                                                               firstReceived.countDown();
                                                       }));
+
+            // 최종 응답을 막아 둔 상태에서 첫 문장만 전달됐는지 검사해야 스트림 진행 전달을 독립적으로 확인할 수 있다.
             assertThat(firstReceived.await(2, TimeUnit.SECONDS)).isTrue();
             assertThat(published).containsExactly("고양이");
             assertThat(running.isDone()).isFalse();
@@ -74,8 +78,10 @@ class ProgressiveAiTransportTest {
         }
     }
 
+    // 진행 문장을 전달했더라도 마지막 전체 응답이 다른 값을 보내면 검증 완료 번역을 반환하지 않는지 확인한다.
     @Test
     void lateFinalMismatchNeverReturnsVerifiedTranslation() throws Exception {
+        // 진행 이벤트의 두 값은 정상으로 두고 마지막 전체 결과에서 첫 값만 바꾼다.
         start(exchange -> {
             exchange.getRequestBody().readAllBytes();
             exchange.getResponseHeaders().set("Content-Type", "text/event-stream");
@@ -97,8 +103,10 @@ class ProgressiveAiTransportTest {
         assertThat(published).containsExactly("고양이", "개");
     }
 
+    // 잘못된 UTF-8이 대체 문자로 복원되어 진행 콜백에 전달되지 않아야 한다.
     @Test
     void malformedUtf8CannotBePublishedAsReplacementCharacters() throws Exception {
+        // 정상 이벤트 틀 안에 잘못된 UTF-8 바이트만 넣어 문자열 디코딩 단계의 거절을 확인한다.
         start(exchange -> {
             exchange.getRequestBody().readAllBytes();
             exchange.getResponseHeaders().set("Content-Type", "text/event-stream");
@@ -120,6 +128,7 @@ class ProgressiveAiTransportTest {
         assertThat(published).isEmpty();
     }
 
+    // 격리된 HTTP 스텁에만 연결하고 고정된 모델·권한 프로필과 점진 실행 기능을 사용하도록 시험 어댑터를 구성한다.
     private OpenAiExecutionAdapter adapter() {
         var adapter = new OpenAiExecutionAdapter(json, "http://127.0.0.1:" + server.getAddress().getPort(),
                 "synthetic-novel-key", "expected-model", "speech-model", "LUNA", true);
@@ -128,8 +137,10 @@ class ProgressiveAiTransportTest {
         return adapter;
     }
 
+    // 빈 값으로 판정된 문장만 실패로 남기고, 뒤이어 도착한 정상 문장은 진행과 최종 결과에서 보존한다.
     @Test
     void identifiedBlankDoesNotDiscardLaterNormalFields() throws Exception {
+        // 정상 필드, 빈 값에 대한 식별 오류, 최종 결과를 같은 스트림에 담아 문장별 판정을 검증한다.
         start(exchange -> {
             exchange.getRequestBody().readAllBytes();
             exchange.sendResponseHeaders(200, 0);
@@ -151,8 +162,10 @@ class ProgressiveAiTransportTest {
         assertThat(translation.items()).containsOnlyKeys(items.getLast().id());
     }
 
+    // 응답 헤더가 도착한 뒤 본문이 멈춰도 전체 요청 기한을 지키고 작업을 종료하는지 확인한다.
     @Test
     void stalledBodyHonorsWholeDeadlineAfterHeaders() throws Exception {
+        // 헤더와 연결 표시를 먼저 전송한 뒤 본문만 늦춰 요청 전체 기한이 적용되는지 확인한다.
         start(exchange -> {
             exchange.getRequestBody().readAllBytes();
             exchange.sendResponseHeaders(200, 0);
@@ -171,6 +184,7 @@ class ProgressiveAiTransportTest {
         assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)).isLessThan(1000);
     }
 
+    // 지정한 핸들러를 루프백의 임시 포트에서만 시작한다. 필요하면 같은 테스트에서 스트림 전송 오류가 나도록 제어할 수 있다.
     private void start(ExchangeHandler handler) throws Exception {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/internal/v1/model/execute-profile-stream", exchange -> {
@@ -180,6 +194,8 @@ class ProgressiveAiTransportTest {
                 exchange.close();
             }
         });
+
+        // 요청 핸들러가 등록된 뒤에만 테스트가 로컬 포트로 접속할 수 있게 서버를 시작한다.
         server.start();
     }
 

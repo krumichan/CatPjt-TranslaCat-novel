@@ -31,6 +31,7 @@ public class LegacyImportRunner implements ApplicationRunner {
         this.report = report;
     }
 
+    /** H2 오프라인 리허설에서 지정한 파일을 읽어 아카이브에 반영하고 지정 경로에 영수증을 쓴다. */
     @Override
     public void run(ApplicationArguments args) throws Exception {
         // 제한된 로컬 export 파일만 읽으며 DSN/운영 연결/자동 export 경로는 제공하지 않는다.
@@ -38,6 +39,8 @@ public class LegacyImportRunner implements ApplicationRunner {
         if (!Files.isRegularFile(input) || Files.size(input) > 50_000_000) {
             throw new IllegalArgumentException("LEGACY_EXPORT_FILE_INVALID");
         }
+
+        // 입력 파일의 범위와 크기를 먼저 확인한 뒤 반영한다. 반영이 성공해야 그 결과를 파일에 쓸 수 있다.
         var receipt = importer.importDocument(json.readTree(input.toFile()));
         json.writerWithDefaultPrettyPrinter().writeValue(Path.of(report).toFile(), receipt);
     }

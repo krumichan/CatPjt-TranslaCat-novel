@@ -15,6 +15,7 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.*;
 
 class LegacyMigrationRehearsalTest {
+    // 레거시 내보내기를 격리 H2에 재적용해 출처와 값이 유지되며 수정된 행과 깨진 참조를 거부하는지 확인한다.
     @Test
     void repeatedAdditiveImportPreservesAllValuesProvenanceRelationsAndRollsBackConflict() throws Exception {
         // 준비: 운영 DB를 읽지 않고 합성 legacy export를 독립 H2에 사용한다.
@@ -27,7 +28,7 @@ class LegacyMigrationRehearsalTest {
                 new LegacyArchiveImporter(jdbc, json, new DataSourceTransactionManager(datasource));
         var export = json.readTree(new ClassPathResource("fixtures/legacy-preservation.json").getInputStream());
 
-        // 실행: 두 번 import하고 동일 schema를 재실행한다.
+        // 먼저 같은 파일을 두 번 반영하고 스키마를 다시 적용해 행과 내보내기 지문의 재사용 여부를 확인한다.
         var first = importer.importDocument(export);
         var repeated = importer.importDocument(export);
         new ResourceDatabasePopulator(new ClassPathResource("schema.sql")).execute(datasource);
@@ -46,7 +47,7 @@ class LegacyMigrationRehearsalTest {
         assertThat(json.readTree(archived).path("provider").asText()).isEqualTo("gemini");
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM novel_source_current", Integer.class)).isZero();
 
-        // 실행/검증: 바뀐 원본 ID는 덮어쓰지 않고 전체 transaction을 rollback한다.
+        // 처음 반영한 원래 JSON을 보관해 두고 같은 식별자의 변경값이 기존 행을 덮어쓰는지 비교한다.
         var conflicting = export.deepCopy();
         ((ObjectNode) conflicting.path("tables").path("episodeContents").get(0)).put("ko", "Changed value");
         assertThatThrownBy(() -> importer.importDocument(conflicting)).hasMessage("LEGACY_ROW_CONFLICT");
