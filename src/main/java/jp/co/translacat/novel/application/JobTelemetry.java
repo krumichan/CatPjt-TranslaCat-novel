@@ -14,6 +14,7 @@ final class JobTelemetry {
     private final Map<String, Object> values = new LinkedHashMap<>();
     private final List<Map<String, Object>> chunks = new ArrayList<>();
 
+    // 현재 작업 소유권과 시작 시각에 관측치를 묶는다. 시도별 기록 전에 계획과 청크별 관측 항목을 저장한다.
     JobTelemetry(NovelRepository store, NovelRepository.Job owner, String traceId, long started,
             TranslationPlanner.Plan plan, double planningMs, int globalLimit, long deadlineMillis,
             String profileIdentity) {
@@ -72,6 +73,7 @@ final class JobTelemetry {
         publish();
     }
 
+    // 계획에 존재하는 청크의 한 시도에 대해 이미 선별한 계측값을 복사해 기존 시도 뒤에 추가한다.
     synchronized void attempt(int chunk, Map<String, Object> attempt) {
         // 동시에 끝난 시도가 서로의 계측을 덮지 않도록 복사·직렬 저장한다.
         @SuppressWarnings("unchecked") var attempts = (List<Map<String, Object>>) chunks.get(chunk).get("attempts");
@@ -79,6 +81,7 @@ final class JobTelemetry {
         publish();
     }
 
+    // 해당 청크의 저장 결과를 받은 뒤 커밋 소요 시간·승인 상태·작업 시작 후 경과 시간을 한 번에 기록한다.
     synchronized void chunkCommitted(int chunk, double commitMs, boolean accepted) {
         chunks.get(chunk).put("commitMs", commitMs);
         chunks.get(chunk).put("commitAccepted", accepted);
@@ -86,6 +89,7 @@ final class JobTelemetry {
         publish();
     }
 
+    // 작업 종료 저장의 소요 시간을 기록한다. 저장소가 영속 저장을 확정한 경우에만 완료 시간도 남긴다.
     synchronized void completed(double finishCommitMs, boolean durable) {
         // 성공 상태 commit 반환 뒤의 관측 시각이며 FE 표시 완료나 응답 전달 시간은 아니다.
         values.put("finishCommitMs", finishCommitMs);

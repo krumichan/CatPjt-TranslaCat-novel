@@ -30,6 +30,7 @@ class QualityLengthPolicyTest {
     private static final String IDENTITY = "gpt-6.1-sol|sol-6.1-low-v1|2026-10-04.1|low|32768|default";
     private final EpisodeKey key = new EpisodeKey("syosyetu", "n2604qf", "1");
 
+    // 표준 Spring 환경에서 고정 계획과 길이로 선택하는 계획의 설정을 읽는다. 모델이나 실제 공급자 환경은 사용하지 않는다.
     private NovelExecutionSettings settings(String mode) {
         try (var context = new AnnotationConfigApplicationContext()) {
             TestPropertySourceUtils.addInlinedPropertiesToEnvironment(context,
@@ -49,6 +50,7 @@ class QualityLengthPolicyTest {
         return new SentenceSegmenter().segment(key, "題", List.of(text), null, null);
     }
 
+    // 요청한 N과 C 값이 같아도 길이 정책의 결정 규칙을 캐시 키에서 구분해야 한다.
     @Test
     void selectedPolicyCannotReuseIdenticalFixedNcCache() {
         // 준비: 같은 N/C라도 길이 선택 규칙은 별도 정책 identity여야 한다.
@@ -63,6 +65,7 @@ class QualityLengthPolicyTest {
                 .isNotEqualTo(fixed.cacheKey(key, source, 1, "empty-v1"));
     }
 
+    // 실제 시작 경로에서는 짧은 원문의 N2·C2를 캐시와 리스 전에 정하고, reader·상태·중복 시작에서 같은 결과를 읽는다.
     @Test
     void realCommandResolvesShortSourceBeforeCacheAndLease() throws Exception {
         // 준비: 설정의 고정 N8 값보다 회차 길이 정책 N2가 우선한다.
@@ -97,6 +100,7 @@ class QualityLengthPolicyTest {
         } finally { command.close(); }
     }
 
+    // 999·1000·1001 코드 포인트 경계에서 규칙을 적용하되 리비전과 실제 계획의 지문을 일치시킨다.
     @Test
     void exactBoundaryUsesEligibleCodePointsAndPreservesSource() {
         var options = settings("QUALITY_LENGTH_V1").options(IDENTITY, 32768);
@@ -111,6 +115,7 @@ class QualityLengthPolicyTest {
         }
     }
 
+    // 본문의 보조 평면 문자와 공백을 정해진 방식으로 세고, 별도 루비 읽기에서 코드 포인트나 원문 ID를 더하지 않는다.
     @Test
     void supplementaryWhitespaceAndRubyDoNotChangeCountingOrCanonicalIds() {
         // 앞뒤 공백은 비어 있지 않은 단위 안에서는 세고 루비 독음은 본문량에 더하지 않는다.
@@ -128,9 +133,11 @@ class QualityLengthPolicyTest {
         assertThat(ruby.segments()).isEqualTo(before);
     }
 
+    // 빈 회차와 단일 대상 회차에서 요청한 병렬도·청크 수를 실제 실행 수와 따로 보존한다.
     @Test
     void requestedAndActualCountsStaySeparateForBlankAndSingleTarget() {
         var options = settings("QUALITY_LENGTH_V1").options(IDENTITY, 32768);
+        // 공백 문자는 번역 대상에서 제외하지만 정책으로 결정한 요청 청크 수는 응답에서 추적할 수 있어야 한다.
         var empty = new TranslationPlanner().plan(source("\uFEFF\t\u3000"), options);
         assertThat(empty.requestedN()).isEqualTo(2);
         assertThat(empty.actualN()).isZero();
@@ -143,6 +150,7 @@ class QualityLengthPolicyTest {
         assertThat(single.adjustmentReasons()).contains("FEWER_TARGET_SEGMENTS");
     }
 
+    // 호환되지 않는 모델 프로필·출력 예산·문맥 정책을 외부 공급자 호출 전에 거절한다.
     @Test
     void incompatibleProfileOrTechnicalPolicyFailsBeforeProviderDispatch() {
         var configured = settings("QUALITY_LENGTH_V1");
@@ -158,6 +166,7 @@ class QualityLengthPolicyTest {
         assertThatThrownBy(() -> TranslationLengthPolicy.resolve(source, wrongContext)).hasMessage("LENGTH_POLICY_CONFIGURATION_MISMATCH");
     }
 
+    // 전역 실행 수나 기한이 후보 정책의 조건을 어긋나면 작업 생성과 호출을 모두 하지 않는다.
     @Test
     void selectedExecutionLimitsRejectBeforeCreatingJobOrCallingAi() {
         // 준비: 잘못된 deadline/global C를 후보 이름으로 숨기지 않는다.
@@ -182,12 +191,15 @@ class QualityLengthPolicyTest {
         } finally { wrongGlobal.close(); wrongDeadline.close(); scheduler.close(); }
     }
 
+    // 기존 JSON이 길이 정책 필드를 생략해도 고정 정책으로 읽고 동일한 과거 지문을 사용한다.
     @Test
     void fixedPolicyFingerprintAndLegacyJsonRemainCompatible() throws Exception {
         var fixed = settings("FIXED").options(IDENTITY, 32768);
         assertThat(fixed.fingerprint()).isEqualTo("0b8b8e3358008a04eacdced929413a8f0b3cf313bbe3af358a12727a893f2909");
         var json = new ObjectMapper();
         var tree = (com.fasterxml.jackson.databind.node.ObjectNode) json.valueToTree(fixed);
+
+        // 과거 저장 형식에 없었던 필드만 지우고 역직렬화해 기본값의 호환성을 확인한다.
         tree.remove("lengthPolicy");
         var restored = json.treeToValue(tree, TranslationOptions.class);
         assertThat(restored).isEqualTo(fixed);
@@ -197,6 +209,7 @@ class QualityLengthPolicyTest {
                 .options().fingerprint()).isNotEqualTo(fixed.fingerprint());
     }
 
+    // 오프라인 계획 도구의 선택 옵션과 직렬화 입력이 실제 번역 경로에서 구성한 요청과 일치하도록 확인한다.
     @Test
     void bridgeResolvesSameOptionsAndPreparedWireAsRuntime() throws Exception {
         var json = new ObjectMapper();
@@ -224,6 +237,7 @@ class QualityLengthPolicyTest {
         assertThat(bridge.get("chunks").get(0).get("instructions").asText()).isEqualTo(prepared.instructions());
     }
 
+    // 격리된 테스트 작업에서 대기·실행 중이 아닌 상태가 나올 때까지 최대 5초만 조회한다.
     private ReaderSnapshot await(NovelQueryService query, String id) throws Exception {
         long end = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
         while (System.nanoTime() < end) {

@@ -23,9 +23,11 @@ public class NovelCommandService {
     private final Map<String, Map<String, String>> retainedResults =
             java.util.Collections.synchronizedMap(new LinkedHashMap<>());
 
+    /** 전용 AI 스케줄러로 작업을 조정한다. 이 인스턴스를 종료하면 스케줄러도 함께 닫는다. */
     public NovelCommandService(NovelRepository store, NovelQueryService query, NovelPorts.Ai ai, long deadlineMillis) {
         this(store, query, ai, deadlineMillis, new FairAiScheduler(10, 256), true);
     }
+    /** 스프링에서 공유 AI 스케줄러를 받는다. 이 인스턴스가 종료되어도 공유 스케줄러는 유지한다. */
     @Autowired
     public NovelCommandService(NovelRepository store, NovelQueryService query, NovelPorts.Ai ai,
             @Value("${novel.translation.deadline-millis:90000}") long deadlineMillis, FairAiScheduler scheduler) {
@@ -41,6 +43,11 @@ public class NovelCommandService {
         this.ownsScheduler = ownsScheduler;
     }
 
+    /**
+     * 현재 회차와 사용자 정책으로 번역 작업을 시작하거나 기존 작업을 조회한다.
+     * 호출자가 지정한 원문 리비전이 현재 버전이어야 하며, 큐가 가득 차거나 재시도가 제한된 경우 업무 오류를 반환한다.
+     * 반환하는 화면은 저장된 작업의 현재 상태이며, AI 처리의 완료는 별도로 조회한다.
+     */
     public ReaderSnapshot start(EpisodeKey key, long actorId, String revision, String idempotencyKey, boolean retry) {
         // 현재 원문과 actor의 용어집을 고정한 뒤 같은 정책으로 계획과 캐시 identity를 만든다.
         long started = System.nanoTime();
@@ -51,6 +58,7 @@ public class NovelCommandService {
                 && (deadlineMillis != 300_000 || scheduler.globalLimit() != 10)) {
             throw new NovelProblem("LENGTH_POLICY_EXECUTION_LIMIT_MISMATCH", 503);
         }
+
         long planningStarted = System.nanoTime();
         var plan = new TranslationPlanner().planResolved(source, selection, !glossary.terms().isEmpty());
         double planningMs = RequestTrace.elapsed(planningStarted);
@@ -67,6 +75,7 @@ public class NovelCommandService {
             throw new NovelProblem("PROVIDER_REFUSAL", 422);
         if (job.providerCalls() >= 256 && !List.of("SUCCEEDED", "RUNNING").contains(job.state()))
             throw new NovelProblem("JOB_CALL_BUDGET_EXHAUSTED", 429);
+
         String traceId = RequestTrace.idOrNew();
 
         // DB lease 소유자만 coordinator를 등록하고 취소·거절 경합에서도 회차 슬롯을 한 번만 반환한다.
@@ -75,6 +84,8 @@ public class NovelCommandService {
                 store.releaseRejected(owner);
                 throw new NovelProblem("TRANSLATION_QUEUE_FULL", 429, true, 1000);
             }
+
+            // 계획과 대기 시간까지 회차 기한에 포함한다. 실행과 실행 전 취소가 겹쳐도 획득한 슬롯은 한 번만 돌려준다.
             long deadline = started + TimeUnit.MILLISECONDS.toNanos(deadlineMillis);
             var released = new java.util.concurrent.atomic.AtomicBoolean();
             Runnable release = () -> {
@@ -106,6 +117,7 @@ public class NovelCommandService {
                         runningJobs.remove(owner.id(), this);
                     }
                 };
+                // 로컬 취소가 실행 대상을 찾을 수 있도록 작업을 먼저 등록한 뒤 코디네이터에 제출한다.
                 runningJobs.put(owner.id(), work);
                 coordinators.execute(work);
             } catch (RuntimeException exception) {
@@ -120,11 +132,16 @@ public class NovelCommandService {
         return query.snapshot(key, source, store.byCache(cacheKey).orElseThrow(), glossary.version());
     }
 
+    /** 사용자의 회차 용어집을 예상 버전으로 갱신하고 저장된 버전을 반환한다. 현재 버전이 다르면 저장소가 거부한다. */
     public NovelRepository.Glossary glossary(
             EpisodeKey key, long actorId, String expectedVersion, Map<String, String> terms) {
         return store.saveGlossary(key, actorId, expectedVersion, terms);
     }
 
+    /**
+     * 사용자와 작업 ID에서 확인되는 실패 구간을 복구한다. 구간 ID를 생략하면 복구 가능한 실패를 모은다.
+     * 요청 키로 중복 복구를 제어하고 즉시 현재 화면을 반환한다. 작업 슬롯을 얻지 못하면 큐 오류를 반환한다.
+     */
     public ReaderSnapshot repair(
             EpisodeKey key, long actorId, String jobId, String revision, String requestKey, String segmentId) {
         // client가 보낸 문장·상태를 사용하지 않는다. 현재 actor/원문/정책과 저장된 실패만 복구 대상이다.
@@ -140,6 +157,8 @@ public class NovelCommandService {
                           .map(ReaderSnapshot.Segment::id)
                           .toList()
                 : List.of(segmentId);
+
+        // 후보를 저장된 결과에서 먼저 구성한다. 소유권을 새로 받은 요청에서만 복구를 예약한다.
         var claim = store.claimRepair(job, source, targets, requestKey, RequestTrace.idOrNew(), deadlineMillis + 5000);
         if (claim.claimed()) {
             var owner = claim.repair();
@@ -148,6 +167,7 @@ public class NovelCommandService {
                 store.finishRepair(owner, source);
                 throw new NovelProblem("TRANSLATION_QUEUE_FULL", 429);
             }
+
             long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(deadlineMillis);
             coordinators.submit(() -> {
                 try {
@@ -160,6 +180,7 @@ public class NovelCommandService {
         return query.status(key, actorId, jobId);
     }
 
+    // 복구 권한을 받은 구간에 결과를 병합한다. 외부 호출과 DB 커밋 사이에도 기한과 현재 번역 정책을 확인한다.
     private void executeRepair(EpisodeKey key, long actor, NovelRepository.Job job, SourceEpisode source,
             NovelRepository.Repair owner, long deadline) {
         Future<NovelPorts.Translation> call = null;
@@ -187,6 +208,7 @@ public class NovelCommandService {
                 long commit = System.nanoTime();
                 if (!store.mergeRepair(owner, reusable, Map.of(), 0, 0))
                     return;
+
                 telemetry.put("retainedCommitMs", RequestTrace.elapsed(commit));
                 telemetry.put("retainedResultCount", reusable.size());
                 forget(job.cacheKey(), reusable.keySet());
@@ -197,6 +219,7 @@ public class NovelCommandService {
                                   .toList();
             if (targets.isEmpty())
                 return;
+
             var options = query.resolve(source).options();
             var glossary = store.glossary(key, actor);
             var references = new ArrayList<Map<String, String>>();
@@ -239,6 +262,8 @@ public class NovelCommandService {
                         references, Math.min(300_000, remaining(deadline)), options.responseShape(),
                         options.validationPolicy(), options.annotationPolicy());
             });
+
+            // 외부 응답의 대상이 정확히 같고 내용도 검증된 뒤에만 다음 저장 시도에서 재사용할 수 있다.
             var translated = call.get(Math.max(1, remaining(deadline)), TimeUnit.MILLISECONDS);
             telemetry.putAll(translated.timings());
             telemetry.put("inputTokens", translated.inputTokens());
@@ -248,6 +273,7 @@ public class NovelCommandService {
                     targets.stream().map(SourceEpisode.Segment::id).collect(java.util.stream.Collectors.toSet());
             if (!translated.items().keySet().equals(expected))
                 throw new NovelProblem("REPAIR_TARGET_MISMATCH", 502);
+
             TranslationContentGuard.validate(targets, translated.items(), options.validationPolicy());
             telemetry.put("novelValidationMs", RequestTrace.elapsed(validationStarted));
             remember(job.cacheKey(), translated.items());
@@ -257,12 +283,15 @@ public class NovelCommandService {
                                     store.glossary(key, actor).version())
                             .equals(job.cacheKey()))
                 throw new NovelProblem("REPAIR_LEASE_LOST", 409);
+
+            // 저장이 받아들인 결과만 임시 보존에서 제거한다. 소유권이 바뀌면 기존 검증 결과를 새 상태로 확정하지 않는다.
             long commit = System.nanoTime();
             if (store.mergeRepair(
                         owner, translated.items(), Map.of(), translated.inputTokens(), translated.outputTokens()))
                 forget(job.cacheKey(), translated.items().keySet());
             telemetry.put("commitMs", RequestTrace.elapsed(commit));
         } catch (Exception exception) {
+            // 실패 코드만 남기고 남은 호출을 취소한다. 인터럽트는 복구 작업을 호출한 쪽도 볼 수 있게 복원한다.
             Throwable cause = exception instanceof ExecutionException ? exception.getCause() : exception;
             String code = cause instanceof NovelProblem p                          ? p.code()
                     : cause instanceof org.springframework.dao.DataAccessException ? "DB_PERSISTENCE_FAILED"
@@ -278,6 +307,7 @@ public class NovelCommandService {
             if (cause instanceof InterruptedException)
                 Thread.currentThread().interrupt();
         } finally {
+            // 응답 또는 오류를 다룬 뒤 최종 상태를 먼저 닫는다. 진단 기록은 그 상태와 별개로 저장한다.
             try {
                 store.finishRepair(owner, source);
             } catch (org.springframework.dao.DataAccessException ignored) { /* lease 만료 후 재연결에서 실패 확정 */
@@ -292,11 +322,14 @@ public class NovelCommandService {
         }
     }
 
+    // 같은 회차 오류를 실패한 구간 ID별 값으로 만들고 저장소 병합에 전달한다.
     private Map<String, String> failureMap(List<String> ids, String code) {
         Map<String, String> result = new HashMap<>();
         ids.forEach(id -> result.put(id, code));
         return result;
     }
+
+    // DB에 쓰지 못한 검증 결과를 제한된 메모리에 보존한다. 이미 보존한 같은 구간의 결과를 교체하지 않는다.
     private void remember(String cache, Map<String, String> values) {
         synchronized (retainedResults) {
             if (!retainedResults.containsKey(cache) && retainedResults.size() >= 32)
@@ -307,11 +340,15 @@ public class NovelCommandService {
                 retainedResults.remove(cache);
         }
     }
+
+    // 저장 재시도에 필요한 보존분을 복사해 이후 등록·정리 작업과 독립된 스냅샷을 반환한다.
     private Map<String, String> retained(String cache) {
         synchronized (retainedResults) {
             return Map.copyOf(retainedResults.getOrDefault(cache, Map.of()));
         }
     }
+
+    // 저장이 확정된 구간만 제거하고 모든 구간이 정리되면 묶음도 제거한다.
     private void forget(String cache, Set<String> ids) {
         synchronized (retainedResults) {
             var values = retainedResults.get(cache);
@@ -323,6 +360,7 @@ public class NovelCommandService {
         }
     }
 
+    /** 소유한 번역 작업을 저장소에서 취소하고 결과 화면을 반환한다. 이미 성공한 작업은 유지하며, 취소가 확정된 경우 로컬 작업도 중단한다. */
     public ReaderSnapshot cancel(EpisodeKey key, long actorId, String jobId) {
         // actor·회차 소유권과 DB 취소 fence가 먼저 결정한다. 이미 완료된 성공은 유지한다.
         NovelRepository.Job existing = store.byId(key, jobId, actorId);
@@ -339,6 +377,7 @@ public class NovelCommandService {
         return query.snapshot(key, source, cancelled, store.glossary(key, actorId).version());
     }
 
+    // 원본 작업 권한으로 누락 청크를 처리한다. 전체 응답이 검증된 경우에만 저장소가 성공으로 확정할 수 있다.
     private void execute(NovelRepository.Job owner, SourceEpisode source, NovelRepository.Glossary glossary,
             TranslationPlanner.Plan plan, String traceId, long deadline, JobTelemetry telemetry) {
         // 이전 성공은 다시 보내지 않고 계획된 청크의 미완료 target만 실행한다.
@@ -362,6 +401,8 @@ public class NovelCommandService {
                                             TranslationOptions.AnnotationPolicy.valueOf(plan.annotationPolicy()),
                                             traceId, deadline, telemetry)));
             }
+
+            // 청크를 제출한 뒤 같은 회차 기한으로 합류한다. 한 청크라도 전체 검증을 통과하지 않으면 회차 전체를 성공으로 표시하지 않는다.
             for (Future<Boolean> future : pending) {
                 if (remaining(deadline) <= 0)
                     throw new TimeoutException();
@@ -389,6 +430,7 @@ public class NovelCommandService {
         }
     }
 
+    // 청크를 호출 예산과 기한 안에서 번역한다. 현재 소유권으로 전체 대상의 저장이 끝났을 때만 true를 반환한다.
     private boolean translate(NovelRepository.Job owner, List<SourceEpisode.Segment> batch,
             TranslationPlanner.Chunk chunk, NovelRepository.Glossary glossary, int concurrency,
             TranslationOptions.ResponseShape shape, TranslationOptions.ValidationPolicy validation,
@@ -399,6 +441,7 @@ public class NovelCommandService {
         for (int attempt = 0; attempt < 2; attempt++) {
             if (remaining(deadline) < 100 || Thread.currentThread().isInterrupted())
                 break;
+
             String callId = owner.id() + ":" + chunk.index() + ":" + attempt;
             AtomicLong queuedMs = new AtomicLong(-1);
             Map<String, Object> span = new LinkedHashMap<>();
@@ -416,24 +459,28 @@ public class NovelCommandService {
                                 store.byCache(owner.cacheKey()).map(job -> job.providerCalls() >= 256).orElse(false);
                         throw new NovelProblem(exhausted ? "JOB_CALL_BUDGET_EXHAUSTED" : "JOB_LEASE_LOST", 409);
                     }
+
                     var context = chunk.context().stream().map(SourceEpisode.Segment::plainJa).toList();
                     if (!ai.progressiveAEnabled())
                         return ai.translate(traceId, callId, batch, context, glossary.terms(),
                                 Math.min(300_000, remaining(deadline)), shape, validation, annotation);
                     return ai.translateProgressive(traceId, callId, batch, context, glossary.terms(),
                             Math.min(300_000, remaining(deadline)), shape, validation, annotation, (segment, text) -> {
+                                // 각 구간을 검증하고 정책을 재확인한 뒤에만 부분 저장한다.
                                 TranslationContentGuard.validate(
                                         List.of(segment), Map.of(segment.id(), text), validation);
                                 requireCurrentPolicy(owner);
                                 if (remaining(deadline) <= 0 || Thread.currentThread().isInterrupted()) {
                                     throw new NovelProblem("JOB_LEASE_LOST", 409);
                                 }
+
                                 remember(owner.cacheKey(), Map.of(segment.id(), text));
                                 try {
                                     if (!store.merge(owner, Map.of(segment.id(), text), Map.of(), 0, 0)) {
                                         forget(owner.cacheKey(), Set.of(segment.id()));
                                         throw new NovelProblem("JOB_LEASE_LOST", 409);
                                     }
+
                                     forget(owner.cacheKey(), Set.of(segment.id()));
                                 } catch (org.springframework.dao.DataAccessException failedCommit) {
                                     // 완전히 검증된 결과는 제한된 메모리에 보존하고 다음 문장 수신을 계속한다.
@@ -454,6 +501,7 @@ public class NovelCommandService {
                 span.put("outputTokens", translated.outputTokens());
                 if (remaining(deadline) <= 0 || Thread.currentThread().isInterrupted())
                     throw new NovelProblem("JOB_DEADLINE_EXCEEDED", 504);
+
                 long commitStarted = System.nanoTime();
                 requireCurrentPolicy(owner);
                 boolean accepted = store.merge(
@@ -479,9 +527,14 @@ public class NovelCommandService {
                 if (cause instanceof InterruptedException)
                     Thread.currentThread().interrupt();
                 long wait = Math.max(50, failure.retryAfterMillis());
-                if (ai.progressiveAEnabled() || progressivePublished.get() || !failure.retryable() || attempt == 1
-                        || failure.code().contains("REFUS") || remaining(deadline) <= wait + 500)
+                if (ai.progressiveAEnabled()
+                        || progressivePublished.get()
+                        || !failure.retryable()
+                        || attempt == 1
+                        || failure.code().contains("REFUS")
+                        || remaining(deadline) <= wait + 500)
                     break;
+
                 try {
                     Thread.sleep(wait);
                 } catch (InterruptedException interrupted) {
@@ -507,10 +560,12 @@ public class NovelCommandService {
         return false;
     }
 
+    // 단조 시계의 마감까지 남은 밀리초를 반환한다. 마감이 지나면 0으로 정규화한다.
     private long remaining(long deadline) {
         return Math.max(0, TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()));
     }
 
+    // 소유권이 참조한 원문과 현재 사용자 용어집으로 정책 키를 다시 계산한다. 달라진 작업의 요청 또는 저장을 거부한다.
     private void requireCurrentPolicy(NovelRepository.Job owner) {
         String[] parts = owner.sourceKey().split(":", -1);
         var key = new EpisodeKey(parts[0], parts[1], parts[2]);
@@ -520,6 +575,7 @@ public class NovelCommandService {
             throw new NovelProblem("TRANSLATION_POLICY_CHANGED", 409);
     }
 
+    /** 대기 중인 코디네이터를 종료한다. 생성자에서 전용으로 만든 AI 스케줄러만 함께 닫는다. */
     @PreDestroy
     public void close() {
         coordinators.shutdownNow();

@@ -26,6 +26,7 @@ class CatalogProgressionTest {
     ObjectMapper mapper = new ObjectMapper();
     FairAiScheduler scheduler;
 
+    // 각 테스트에서 독립 H2 저장소와 스케줄러를 초기화해 이전 작업의 리스와 완료 이력이 섞이지 않게 한다.
     @BeforeEach
     void setup() {
         var ds = new DriverManagerDataSource("jdbc:h2:mem:" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1", "sa", "");
@@ -42,6 +43,7 @@ class CatalogProgressionTest {
         scheduler.close();
     }
 
+    // 카드 50개의 도착 순서와 원래 순위를 저장하고, 재시작 후 일부 실패 재시도가 전체 완료로 이어지는지 확인한다.
     @Test
     void fiftyCardsPersistCompletionOrderAndOriginalRankAcrossRestart() {
         // 준비: 순위순 원문은 아직 화면에 도착하지 않았다.
@@ -87,6 +89,7 @@ class CatalogProgressionTest {
                 .isEqualTo(arrival);
     }
 
+    // 같은 번역을 구독하는 목록을 독립적으로 취소하며, 리스를 잃은 작업은 늦게 도착한 값을 게시할 수 없는지 확인한다.
     @Test
     void sharedWorkHasIndependentConsumersAndStaleOwnerCannotPublishAfterExpiry() {
         // 준비: 두 목록이 같은 cache key를 구독한다.
@@ -112,6 +115,7 @@ class CatalogProgressionTest {
                 .isEqualTo(1);
     }
 
+    // 변경된 순위나 검색 결과에서 이미 있는 번역이 먼저 보이며, 같은 요청 키로 다른 선택자를 접수할 수 없는지 확인한다.
     @Test
     void cachedCardsArriveFirstAndRequestKeysCannotChangeSelector() {
         // 준비
@@ -127,6 +131,7 @@ class CatalogProgressionTest {
                 .hasMessage("IDEMPOTENCY_CONFLICT");
     }
 
+    // 남겨진 대기 항목은 조회에서 실패로만 확정하고, 명시 재시도가 승인된 뒤에만 새 대기 시각을 부여한다.
     @Test
     void abandonedPendingQueueBecomesRetryableWithoutAutomaticGeneration() {
         // 준비: 프로세스가 실행 전에 중단된 영속 대기 항목.
@@ -144,6 +149,7 @@ class CatalogProgressionTest {
                 .isZero();
     }
 
+    // 2분 경과를 정상 대기로 유지하고 5분을 넘긴 고아 항목만 기존 호출 횟수를 늘리지 않고 실패로 확정한다.
     @Test
     void twoMinuteQueueWaitIsPendingButFiveMinuteOrphanFailsWithoutClaiming() {
         // 준비: 정상 C4 목록의 대기 시간은 provider 실행 시간과 분리한다.
@@ -162,6 +168,7 @@ class CatalogProgressionTest {
                 .isZero();
     }
 
+    // 스케줄러의 실제 대기 시간이 공급자 실행 기한을 줄이지 않고, 저장용 리스는 그보다 길게 주어지는지 확인한다.
     @Test
     void queuedCardReceivesFullProviderBudgetAndSeparateCommitLease() throws Exception {
         // 준비: 공유 슬롯을 점유하여 목록을 실제 scheduler 대기열에 둔다.
@@ -169,6 +176,7 @@ class CatalogProgressionTest {
         scheduler = new FairAiScheduler(1, 256);
         CountDownLatch blockerEntered = new CountDownLatch(1);
         CountDownLatch releaseBlocker = new CountDownLatch(1);
+        // 제어된 점유 작업이 먼저 시작하게 해 다음 목록 요청이 실제로 대기열에 들어가도록 한다.
         scheduler.submit("existing", 1, System.nanoTime() + TimeUnit.SECONDS.toNanos(10), ignored -> {}, () -> {
             blockerEntered.countDown();
             releaseBlocker.await(5, TimeUnit.SECONDS);
@@ -184,6 +192,7 @@ class CatalogProgressionTest {
             public String speechModel() {
                 return "test-speech";
             }
+            // 스텁이 호출된 정확한 시점에서 실행 예산과 DB에 저장한 리스의 나머지 시간을 기록한다.
             public NovelPorts.Translation translate(
                     String trace, List<SourceEpisode.Segment> items, List<String> context, long remaining) {
                 providerBudget.set(remaining);
@@ -219,6 +228,7 @@ class CatalogProgressionTest {
                 .isEqualTo(1);
     }
 
+    // 같은 사용자와 원문에서는 순위와 검색이 달라도 번역을 공유하고, 사용자나 원문이 바뀌면 별도 작업을 시작한다.
     @Test
     void commandReusesTranslationAcrossRankAndQueryButNotActorOrSourceChange() throws Exception {
         // 준비: 실제 service orchestration, 제어된 AI port.
@@ -232,6 +242,7 @@ class CatalogProgressionTest {
             public String speechModel() {
                 return "test-speech";
             }
+            // 합류 테스트가 두 번째 구독을 등록할 동안 같은 번역 호출을 대기시킨다.
             public NovelPorts.Translation translate(
                     String trace, List<SourceEpisode.Segment> items, List<String> context, long remaining) {
                 calls.incrementAndGet();
@@ -287,9 +298,11 @@ class CatalogProgressionTest {
         assertThat(calls.get()).isEqualTo(3);
     }
 
+    // 기본 테스트 사용자 ID로 완료 대기를 실행한다.
     private void awaitReady(String id) throws Exception {
         awaitReady(1, id);
     }
+    // 로컬 목록에서 한 장 이상의 카드가 완료될 때까지 제한 시간 안에서 상태를 확인한다.
     private void awaitReady(long actor, String id) throws Exception {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
         while (store.snapshot(actor, id).ready() == 0 && System.nanoTime() < deadline)
@@ -308,6 +321,7 @@ class CatalogProgressionTest {
     private static CatalogModels.Selector selector(String kind, String language, String keyword) {
         return new CatalogModels.Selector(kind, "daily", "0", keyword, 1, language);
     }
+    // 순위와 소스 위치를 분리해 기록한 같은 형태의 합성 카드를 원하는 개수만큼 만든다.
     private static List<CatalogModels.SourceCard> cards(int count) {
         List<CatalogModels.SourceCard> cards = new ArrayList<>();
         for (int i = 1; i <= count; i++)

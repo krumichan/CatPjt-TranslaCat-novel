@@ -24,6 +24,10 @@ public record TranslationOptions(int requestedChunks, int requestedConcurrency, 
     }
     public static final String VERSION = "novel-plan-v1";
 
+    /**
+     * 個別の選択が指定されていない項目にだけ、既定の応答・分割・検証ポリシーを適用する。
+     * 要求した分割数、同時実行数またはプロファイルが有効でなければ 422 とする。
+     */
     public TranslationOptions {
         if (responseShape == null)
             responseShape = ResponseShape.ARRAY_V2;
@@ -35,10 +39,17 @@ public record TranslationOptions(int requestedChunks, int requestedConcurrency, 
             annotationPolicy = AnnotationPolicy.NONE;
         if (lengthPolicy == null)
             lengthPolicy = LengthPolicy.FIXED;
-        if (strategy == null || context == null || requestedChunks < 0 || requestedChunks > 16
-                || requestedChunks == 0 && strategy != Strategy.LEGACY || requestedConcurrency < 1
-                || requestedConcurrency > 10 || maxOutputTokens < 1024 || maxOutputTokens > 32768
-                || profileIdentity == null || !profileIdentity.matches("[A-Za-z0-9._:|/-]{1,240}")) {
+        if (strategy == null
+                || context == null
+                || requestedChunks < 0
+                || requestedChunks > 16
+                || requestedChunks == 0 && strategy != Strategy.LEGACY
+                || requestedConcurrency < 1
+                || requestedConcurrency > 10
+                || maxOutputTokens < 1024
+                || maxOutputTokens > 32768
+                || profileIdentity == null
+                || !profileIdentity.matches("[A-Za-z0-9._:|/-]{1,240}")) {
             throw new NovelProblem("TRANSLATION_OPTIONS_INVALID", 422);
         }
     }
@@ -63,14 +74,21 @@ public record TranslationOptions(int requestedChunks, int requestedConcurrency, 
                 AnnotationPolicy.NONE);
     }
 
+    /** 従来の分割方式と現在文脈を使う既定の翻訳実行設定を返す。 */
     public static TranslationOptions baseline(String profileIdentity) {
         return new TranslationOptions(0, 2, Strategy.LEGACY, Context.CURRENT, 8192, profileIdentity);
     }
 
+    /**
+     * キャッシュと診断に使う実行オプションの SHA-256 を返す。
+     * 互換性のある既定設定で過去の識別子を維持し、追加で選んだ方針だけを固定順序で加える。
+     */
     public String fingerprint() {
         String material =
                 String.join("|", VERSION, Integer.toString(requestedChunks), Integer.toString(requestedConcurrency),
                         strategy.name(), context.name(), Integer.toString(maxOutputTokens), profileIdentity);
+
+        // 既定値の材料を確定してから拡張項目を追加する。追加順は既存のキャッシュ識別子に含まれる。
         if (responseShape != ResponseShape.ARRAY_V2)
             material += "|" + responseShape.schemaVersion();
         if (segmentationPolicy != SentenceSegmenter.Policy.LEGACY_V1)

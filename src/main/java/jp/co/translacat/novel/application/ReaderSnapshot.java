@@ -7,6 +7,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.LinkedHashMap;
 
+/** 読書画面に返す原文、翻訳状態と観測情報のスナップショット。レコードの要素名は応答の契約に含まれる。 */
 public record ReaderSnapshot(String revision, String segmentationVersion, Title title, Pager pagerInfo,
         List<Segment> segments, int totalSegments, long completedSegments, String state, String jobId,
         long eventSequence, boolean durableComplete, String policyVersion, String glossaryVersion, String traceId,
@@ -23,12 +24,18 @@ public record ReaderSnapshot(String revision, String segmentationVersion, Title 
             String rawJa, String plainJa, String ko, String status, String errorCode,
             List<SourceEpisode.RubyToken> rubyTokens) {}
 
+    /** 既定の用語集の版を持つ読書用スナップショットを作る。ジョブは未開始なら null を渡す。 */
     public static ReaderSnapshot of(EpisodeKey key, SourceEpisode source, NovelRepository.Job job) {
         return of(key, source, job, jp.co.translacat.novel.domain.TranslationPolicy.GLOSSARY_VERSION);
     }
 
+    /**
+     * 原文の順序でセグメントを並べ、対応するジョブがあれば翻訳と失敗状態を投影する。
+     * 原文の版とジョブの対応は呼び出し側で検証する。診断と修復の情報は後続のコピーで設定できる。
+     */
     public static ReaderSnapshot of(
             EpisodeKey key, SourceEpisode source, NovelRepository.Job job, String glossaryVersion) {
+        // 翻訳対象外の空片は完了として扱う。ジョブの結果とエラーは原文のセグメント ID で引く。
         List<Segment> segments =
                 source.segments()
                         .stream()
@@ -46,6 +53,8 @@ public record ReaderSnapshot(String revision, String segmentationVersion, Title 
                                     error, segment.rubyTokens());
                         })
                         .toList();
+
+        // 表示用の各行を確定してから、その順序と状態を使って完了数と連続進捗を集計する。
         return new ReaderSnapshot(source.revision(), source.segmentationVersion(),
                 new Title(source.title(), source.title(), null),
                 new Pager(source.prevEpisodeId(), source.nextEpisodeId(),
@@ -60,9 +69,12 @@ public record ReaderSnapshot(String revision, String segmentationVersion, Title 
                 job == null ? null : job.state());
     }
 
+    // 原文順の一覧から、全体の完了量と先頭から欠けずにつながる完了量を別々に数える。
     private static Progress progress(List<Segment> segments) {
         long total = 0, completed = 0, prefix = 0, targets = 0, completedTargets = 0;
         boolean contiguous = true;
+
+        // 対象の長さと件数を先に足し、成功が途切れた後は全体の完了量だけを加算する。
         for (Segment segment : segments) {
             int size = jp.co.translacat.novel.domain.SourceText.eligibleCodePoints(segment.plainJa());
             total += size;
@@ -80,6 +92,7 @@ public record ReaderSnapshot(String revision, String segmentationVersion, Title 
         return new Progress(total, completed, prefix, targets, completedTargets);
     }
 
+    /** 実行診断と診断内の文字列の追跡 ID を設定したコピーを返す。リクエストの追跡 ID は保持する。 */
     public ReaderSnapshot withDiagnostics(Map<String, Object> diagnostics) {
         String run = diagnostics.get("traceId") instanceof String value ? value : null;
         return new ReaderSnapshot(revision, segmentationVersion, title, pagerInfo, segments, totalSegments,
@@ -87,6 +100,7 @@ public record ReaderSnapshot(String revision, String segmentationVersion, Title 
                 traceId, run, audioPolicyVersion, progress, diagnostics, timings, recovery, initialAttemptState);
     }
 
+    /** 現在のリクエストに関する追跡 ID とタイミングを設定したコピーを返す。追跡がなければ空の計測を使う。 */
     public ReaderSnapshot observed() {
         RequestTrace current = RequestTrace.current();
         return new ReaderSnapshot(revision, segmentationVersion, title, pagerInfo, segments, totalSegments,
@@ -95,12 +109,17 @@ public record ReaderSnapshot(String revision, String segmentationVersion, Title 
                 current == null ? Map.of() : current.snapshot(), recovery, initialAttemptState);
     }
 
+    /** 現在有効な音声ポリシーの識別子を設定したコピーを返す。 */
     public ReaderSnapshot withAudioPolicy(String value) {
         return new ReaderSnapshot(revision, segmentationVersion, title, pagerInfo, segments, totalSegments,
                 completedSegments, state, jobId, eventSequence, durableComplete, policyVersion, glossaryVersion,
                 traceId, runTraceId, value, progress, execution, timings, recovery, initialAttemptState);
     }
 
+    /**
+     * 指定された修復と初回試行の状態を設定したコピーを返す。修復がなければ修復情報は null とする。
+     * 修復対象の順序を保ち、結果を保存した対象だけを完了済みとして載せる。
+     */
     public ReaderSnapshot withRecovery(NovelRepository.Repair repair, String initial, Map<String, Object> diagnostics) {
         Recovery value = repair == null
                 ? null

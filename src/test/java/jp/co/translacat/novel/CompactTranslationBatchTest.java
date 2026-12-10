@@ -18,6 +18,7 @@ import static org.assertj.core.api.Assertions.*;
 class CompactTranslationBatchTest {
     private final ObjectMapper json = new ObjectMapper();
 
+    // 같은 문장을 서로 다른 ID로 보낸 뒤 입력을 바꾸거나 응답 순서를 뒤집어도 배치의 대응이 유지되는지 확인한다.
     @Test
     void repeatedTextHasDistinctWireAndCanonicalIdsAndReversedOutputRestoresCorrectly() {
         // 준비
@@ -40,6 +41,7 @@ class CompactTranslationBatchTest {
         assertThatThrownBy(() -> restored.clear()).isInstanceOf(UnsupportedOperationException.class);
     }
 
+    // 누락·중복·불명 ID가 섞인 응답이나 중복 원본 ID에서 일부 결과를 저장하지 않도록 오류를 반환하는지 확인한다.
     @Test
     void missingDuplicateExtraCanonicalAndWrongTypeIdsNeverPartiallyRestore() {
         // 준비
@@ -60,6 +62,7 @@ class CompactTranslationBatchTest {
                 .hasMessage("TRANSLATION_BATCH_INVALID");
     }
 
+    // 짧은 ID가 같은 두 배치를 동시에 처리해도 각 회차의 원래 ID 집합이 섞이지 않는지 확인한다.
     @Test
     void concurrentCallsUsingSameAliasesCannotCrossTheirCanonicalMappings() throws Exception {
         // 준비: 다른 회차의 같은 text는 다른 canonical ID 집합을 가진다.
@@ -72,7 +75,7 @@ class CompactTranslationBatchTest {
         var executor = Executors.newFixedThreadPool(4);
 
         try {
-            // 실행 및 검증
+            // 같은 응답을 두 배치에 번갈아 제출하고 전체 Future를 기다려 작업 스레드의 단언 실패도 수집한다.
             List<java.util.concurrent.Future<?>> requests = new ArrayList<>();
             for (int i = 0; i < 100; i++) {
                 boolean even = i % 2 == 0;
@@ -91,6 +94,7 @@ class CompactTranslationBatchTest {
         }
     }
 
+    // 지정한 회차 번호로 같은 형식의 원문을 분할해 회차마다 다른 원래 ID를 얻는다.
     private List<SourceEpisode.Segment> segments(String text, String episode) {
         return new SentenceSegmenter()
                 .segment(new EpisodeKey("syosyetu", "n123aa", episode), "題", List.of(text), null, null)

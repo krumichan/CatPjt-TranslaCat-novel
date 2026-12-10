@@ -64,6 +64,7 @@ public final class CatalogModels {
     public record Snapshot(String snapshotId, long eventSequence, String state, int total, int ready, int failed,
             Map<String, Object> pageInfo, Selector selector, List<Item> items, String traceId, long sourceFetchMs) {}
 
+    // 索引から省略された文字列は空にそろえる。値を切り詰めず、上限を超えた入力は 400 とする。
     private static String bounded(String value, int max) {
         if (value == null)
             return "";
@@ -72,6 +73,7 @@ public final class CatalogModels {
         return value;
     }
 
+    // どの選択・一覧入力でも、検証に失敗した場合の契約は同じエラーコードとする。
     private static void invalid() {
         throw new NovelProblem("CATALOG_REQUEST_INVALID", 400);
     }

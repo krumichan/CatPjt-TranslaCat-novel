@@ -23,6 +23,7 @@ class DomainInvariantTest {
     private final SentenceSegmenter segmenter = new SentenceSegmenter();
     private final ObjectMapper json = new ObjectMapper();
 
+    // 인용·공백·빈 문단과 같은 문장의 중복 위치를 모두 보존하고, 분할 뒤 원문을 같은 순서로 복원할 수 있는지 확인한다.
     @Test
     void reconstructionPreservesQuotesWhitespaceEmptyParagraphsAndDuplicatePositions() {
         // 준비
@@ -53,6 +54,7 @@ class DomainInvariantTest {
         });
     }
 
+    // 원문이 같아 보여도 분할 위치·모델·사용자·리비전이 달라지면 캐시 키로 서로의 결과를 재사용하지 않는다.
     @Test
     void revisionAndCacheIdentityIncludePositionScopeModelAndSource() {
         // 준비
@@ -70,6 +72,7 @@ class DomainInvariantTest {
         assertThatThrownBy(() -> new EpisodeKey("kakuyomu", "n123aa", "1")).hasMessage("PLATFORM_NOT_SUPPORTED");
     }
 
+    // 순서가 뒤집힌 응답도 ID로 정확히 합치고, 누락·중복·추가·잘못된 구조는 문장부호를 고쳐서 수용하지 않는다.
     @Test
     void strictOutputMapsReversedIdsAndRejectsEveryMalformedSetWithoutEditingQuotes() throws Exception {
         // 준비
@@ -96,6 +99,7 @@ class DomainInvariantTest {
                 .isInstanceOf(NovelProblem.class);
     }
 
+    // 공개 본문과 루비 메타데이터만 읽고, 작가 주석이나 허용하지 않은 탐색 링크가 본문 및 다음 회차에 섞이지 않게 검증한다.
     @Test
     void parserExcludesNotesRemovesRubyReadingsAndNeverExecutesOrFollowsUntrustedHtml() {
         // 준비
@@ -116,6 +120,7 @@ class DomainInvariantTest {
                 .containsExactly(new SourceEpisode.RubyToken(0, 1, "猫", "ねこ"));
     }
 
+    // 음성은 전체 문장을 손실 없이 바이트 한도 안에서 나누고, 번역은 여러 문장을 한 요청으로 합칠 수 있어야 한다.
     @Test
     void speechPartsPreserveEverythingWithinUtf8LimitAndTranslationChunksBatchMultipleSentences() {
         // 준비
