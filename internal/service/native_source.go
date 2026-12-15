@@ -391,10 +391,15 @@ func nativeSnapshot(ep episode, source nativeSource, job *nativeJob, glossary, t
 	var state = "SOURCE_READY"
 	var id, initial any
 	var event int64
+	execution := map[string]any{}
 	var total, finished, prefix, targets, doneTargets, done int
 	contiguous := true
 	if job != nil {
 		id, state, event, initial = job.ID, job.State, job.Event, job.State
+		if state == "RUNNING" || state == "QUEUED" {
+			// 途中から閲覧しても、サーバー側の実行権が失効するまで監視できるよう残り時間を返す。
+			execution["executionDeadlineMs"] = min(int64(600_000), max(int64(100), job.Lease-time.Now().UnixMilli()))
+		}
 	}
 
 	// 原文順にジョブの結果とエラーを重ねる。翻訳対象外の空白区間は成功として数える。
@@ -413,6 +418,8 @@ func nativeSnapshot(ep episode, source nativeSource, job *nativeJob, glossary, t
 				translated, status = result, "SUCCEEDED"
 			} else if code := job.Errors[item.ID]; code != "" {
 				failureCode, status = code, "FAILED"
+			} else if job.State == "FAILED" || job.State == "PARTIAL" || job.State == "CANCELLED" {
+				failureCode, status = "TRANSLATION_NOT_GENERATED", "FAILED"
 			}
 		}
 
@@ -455,6 +462,6 @@ func nativeSnapshot(ep episode, source nativeSource, job *nativeJob, glossary, t
 		"glossaryVersion": glossary, "traceId": nil, "runTraceId": nil, "audioPolicyVersion": "pronunciation-plain-v1-marin-normal",
 		"progress": map[string]int{"sourceCodePoints": total, "completedSourceCodePoints": finished, "contiguousPrefixCodePoints": prefix,
 			"totalTargetSegments": targets, "completedTargetSegments": doneTargets},
-		"execution": map[string]any{}, "timings": map[string]any{}, "recovery": nil, "initialAttemptState": initial, "targetLanguage": target,
+		"execution": execution, "timings": map[string]any{}, "recovery": nil, "initialAttemptState": initial, "targetLanguage": target,
 	}
 }

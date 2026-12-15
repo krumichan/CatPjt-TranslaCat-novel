@@ -35,13 +35,22 @@ var (
 	ErrRequestBound    = errors.New("translation request key is bound to another input")
 	ErrGlossaryChanged = errors.New("glossary revision changed")
 	ErrJobMissing      = errors.New("translation job missing for owner and source")
+	ErrJobActive       = errors.New("translation job already running")
 )
 
 // Reservation は原文・辞書・翻訳条件を固定した一回分の登録要求。
 type Reservation struct {
-	Actor                                                                    int64
-	RequestKey, Key, SharedKey, SourceKey, Revision, Target, GlossaryVersion string
-	RetryFailed                                                              bool
+	RepairID        string
+	BatchCount      int
+	Actor           int64
+	RequestKey      string
+	Key             string
+	SharedKey       string
+	SourceKey       string
+	Revision        string
+	Target          string
+	GlossaryVersion string
+	RetryFailed     bool
 }
 
 // Store は辞書と翻訳結果の永続化、並行処理と権限の原子操作を提供する。

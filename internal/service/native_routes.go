@@ -254,8 +254,8 @@ func (n *nativeNovel) cancelRoute(c *gin.Context, ep episode, actor int64) (any,
 	return n.cancelTranslation(c.Request.Context(), ep, actor, c.Param("job"))
 }
 
-// repairRoute は認証済み利用者が所有する対象回のジョブで、現在版に属する失敗区間だけを再試行する。
-// 原文または辞書の版が一致しない場合は 409、指定した失敗区間がなければ 404 を返す。
+// repairRoute は所有する現行版の失敗・未生成区間だけを再試行する。
+// 実行中または版が一致しない場合は 409、指定した未完了区間がなければ 404 を返す。
 func (n *nativeNovel) repairRoute(c *gin.Context, ep episode, actor int64) (any, error) {
 	ctx := c.Request.Context()
 	// コマンドを解釈する前に所有者と回を照合し、対象の操作が許されているか確かめる。
@@ -272,20 +272,9 @@ func (n *nativeNovel) repairRoute(c *gin.Context, ep episode, actor int64) (any,
 	if in.Revision != job.Revision {
 		return nil, &failure{409, "SOURCE_REVISION_CHANGED", false}
 	}
-	if in.Segment != "" && job.Errors[in.Segment] == "" {
-		return nil, &failure{404, "SEGMENT_NOT_FOUND", false}
-	}
 
-	// 既存ジョブの言語で辞書を読み、再試行が当時と同じ用語設定で行えるか確認する。
-	glossary, err := n.readGlossary(ctx, ep, actor, job.Target)
-	if err != nil {
-		return nil, err
-	}
-	if glossary.Version != job.GlossaryVersion {
-		return nil, &failure{409, "GLOSSARY_VERSION_CHANGED", false}
-	}
-
-	// すべての前提が一致してから再試行モードを設定する。翻訳先は既存ジョブから引き継ぐ。
+	// 予約に使う原文と辞書を一度だけ読み、元の仕事と照合する。
+	in.repair = job
 	in.RetryFailed = true
 	return n.startTranslation(ctx, ep, actor, job.Target, in)
 }
