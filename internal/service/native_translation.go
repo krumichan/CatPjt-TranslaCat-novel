@@ -18,6 +18,7 @@ import (
 type nativeJob = translation.Job
 
 type nativeTranslationCommand struct {
+	repair         *nativeJob
 	Revision       string  `json:"revision"`
 	IdempotencyKey string  `json:"idempotencyKey"`
 	Target         *string `json:"targetLanguage"`
@@ -190,15 +191,114 @@ func (n *nativeNovel) startTranslation(ctx context.Context, ep episode, actor in
 // reserveJob は actor・原文・辞書版を固定し、保存側で同じ要求とキャッシュを確定する。
 func (n *nativeNovel) reserveJob(ctx context.Context, ep episode, source nativeSource, actor int64, target string, glossary Glossary, in nativeTranslationCommand) (*nativeJob, bool, error) {
 	key, shared := n.translationKeys(ep, source, target, glossary.Version, actor)
+	var repairID string
+	if previous := in.repair; previous != nil {
+		if previous.GlossaryVersion != glossary.Version {
+			return nil, false, &failure{409, "GLOSSARY_VERSION_CHANGED", false}
+		}
+		if previous.Key != key {
+			return nil, false, &failure{409, "TRANSLATION_POLICY_CHANGED", false}
+		}
+
+		// 期限切れで未生成の文も許可する。空行・確定済み・別の回の ID は除く。
+		if in.Segment != "" && !slices.ContainsFunc(source.Segments, func(item nativeSegment) bool {
+			_, saved := previous.Results[item.ID]
+			return item.ID == in.Segment && storyLength(item.Plain) > 0 && !saved
+		}) {
+			return nil, false, &failure{404, "SEGMENT_NOT_FOUND", false}
+		}
+		repairID = previous.ID
+	}
+
+	batches := translationBatches(source, in.repair, in.Segment)
 	job, enqueue, err := n.translations.Reserve(ctx, translation.Reservation{
-		Actor: actor, RequestKey: in.IdempotencyKey, Key: key, SharedKey: shared,
-		SourceKey: ep.sourceKey(), Revision: source.Revision, Target: target,
-		GlossaryVersion: glossary.Version, RetryFailed: in.RetryFailed,
+		RepairID:        repairID,
+		BatchCount:      len(batches),
+		Actor:           actor,
+		RequestKey:      in.IdempotencyKey,
+		Key:             key,
+		SharedKey:       shared,
+		SourceKey:       ep.sourceKey(),
+		Revision:        source.Revision,
+		Target:          target,
+		GlossaryVersion: glossary.Version,
+		RetryFailed:     in.RetryFailed,
 	})
 	if errors.Is(err, translation.ErrRequestBound) {
 		return nil, false, &failure{409, "IDEMPOTENCY_KEY_CONFLICT", false}
 	}
+	if errors.Is(err, translation.ErrJobActive) {
+		return nil, false, &failure{409, "TRANSLATION_IN_PROGRESS", true}
+	}
+	if errors.Is(err, translation.ErrJobMissing) {
+		return nil, false, &failure{404, "JOB_NOT_FOUND", false}
+	}
 	return job, enqueue, err
+}
+
+// recordTranslations は未知 ID や通信失敗の応答を破棄し、欠落・空文字だけなら該当文を再試行対象とする。
+func recordTranslations(job *nativeJob, batch []nativeSegment, texts map[string]string, err error) {
+	code := "TRANSLATION_FAILED"
+	var upstream *failure
+	if errors.As(err, &upstream) && upstream.code == "TRANSLATION_UPSTREAM_FAILED" {
+		code = upstream.code
+	}
+
+	// 重複は HTTP アダプターで拒否済み。要求外の ID があれば対応関係を信頼しない。
+	valid := err == nil
+	for id := range texts {
+		if !slices.ContainsFunc(batch, func(item nativeSegment) bool { return id == item.ID }) {
+			valid = false
+			break
+		}
+	}
+	for _, item := range batch {
+		text := texts[item.ID]
+		if valid && strings.TrimSpace(text) != "" && len(text) <= 72_000 {
+			job.Results[item.ID] = text
+			delete(job.Errors, item.ID)
+		} else {
+			job.Errors[item.ID] = code
+		}
+	}
+}
+
+// translationBatches は未保存の本文だけを原文順にまとめ、予約と実行で同じ分割を使う。
+func translationBatches(source nativeSource, job *nativeJob, selected string) [][]nativeSegment {
+	var pending []nativeSegment
+	for _, segment := range source.Segments {
+		if storyLength(segment.Plain) == 0 || (selected != "" && segment.ID != selected) {
+			continue
+		}
+		if job != nil {
+			if _, saved := job.Results[segment.ID]; saved {
+				continue
+			}
+		}
+		pending = append(pending, segment)
+	}
+
+	// 失敗した範囲を明示的に復旧するときだけ予算を半分にし、同じ失敗の影響を限定する。
+	var batches [][]nativeSegment
+	for len(pending) > 0 {
+		limit := 5000
+		if job != nil && job.Errors[pending[0].ID] != "" {
+			limit /= 2
+		}
+		size := 1
+		budget := storyLength(pending[0].Plain)*3 + 120
+		for size < len(pending) && size < 40 {
+			cost := storyLength(pending[size].Plain)*3 + 120
+			if budget+cost > limit {
+				break
+			}
+			budget += cost
+			size++
+		}
+		batches = append(batches, pending[:size])
+		pending = pending[size:]
+	}
+	return batches
 }
 
 // translateJob は期限と fence を共有し、モデル障害が確定済みの部分を消さないようにする。
@@ -216,46 +316,14 @@ func (n *nativeNovel) translateJob(ep episode, source nativeSource, job nativeJo
 		return
 	}
 
-	// 旧分割予算と対応 ID を保つ。各応答の内容を検証してから部分結果を確定する。
-	var pending []nativeSegment
-	for _, segment := range source.Segments {
-		if storyLength(segment.Plain) > 0 && (selected == "" || segment.ID == selected) {
-			if _, ok := job.Results[segment.ID]; !ok {
-				pending = append(pending, segment)
-			}
-		}
-	}
-	for len(pending) > 0 {
-		size := 1
-		budget := storyLength(pending[0].Plain)*3 + 120
-		for size < len(pending) && size < 40 {
-			cost := storyLength(pending[size].Plain)*3 + 120
-			if budget+cost > 5000 {
-				break
-			}
-			budget += cost
-			size++
-		}
-		batch := pending[:size]
+	// 保存時点で確定している文を除外し、各応答を検査してから次へ進む。
+	for _, batch := range translationBatches(source, &job, selected) {
 		translated, err := n.translator.translate(ctx, nativeTranslationInput{source.Revision, ep.sourceKey(), job.Target, n.model,
 			readerPolicy(job.Target), glossary.Terms, batch})
-		// 一部の応答だけを成功にしない。要求した全 ID の結果を検査してから、同じバッチの確定結果またはエラーを記録する。
-		valid := err == nil && len(translated) == len(batch)
-		for _, item := range batch {
-			valid = valid && strings.TrimSpace(translated[item.ID]) != "" && len(translated[item.ID]) <= 72_000
-		}
-		for _, item := range batch {
-			if valid {
-				job.Results[item.ID] = translated[item.ID]
-				delete(job.Errors, item.ID)
-			} else {
-				job.Errors[item.ID] = "TRANSLATION_FAILED"
-			}
-		}
+		recordTranslations(&job, batch, translated, err)
 		if !n.translations.FinishStep(ctx, job, "RUNNING") {
 			return
 		}
-		pending = pending[size:]
 	}
 	// 指定範囲の実行が完了しても、本文のある全パートに結果が揃った場合だけ回を成功とする。
 	state := "SUCCEEDED"

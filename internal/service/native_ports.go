@@ -206,6 +206,9 @@ func (p *nativeHTTPProvider) call(ctx context.Context, method, path string, quer
 	if result.StatusCode == http.StatusNotFound {
 		return &failure{404, "NOVEL_NOT_FOUND", false}
 	}
+	if result.StatusCode == http.StatusBadGateway && path == "/v1/novel-translation" {
+		return &failure{502, "TRANSLATION_UPSTREAM_FAILED", true}
+	}
 	if result.StatusCode != http.StatusOK {
 		return &failure{503, "NOVEL_DEPENDENCY_UNAVAILABLE", true}
 	}

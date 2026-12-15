@@ -12,7 +12,11 @@ import (
 	"translacat/novel/internal/translation"
 )
 
-const jobLease = 2 * time.Minute
+// jobLease は直列呼び出しの上限と待機枠を見込み、長い回でも有限の期限を設ける。
+func jobLease(batches int) time.Duration {
+	// 依存先は一要求 20 秒、短い回は従来どおり 2 分。画面の最大監視期限は 10 分。
+	return min(10*time.Minute, max(2*time.Minute, time.Duration(batches+1)*20*time.Second))
+}
 
 // Store は所有者隔離のため、他の仕事と同じ退会フェンスを利用する。
 type Store struct {
@@ -159,7 +163,7 @@ func (s *Store) Reserve(ctx context.Context, in translation.Reservation) (*trans
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return nil, false, err
 	}
-	lease := time.Now().Add(jobLease).UnixMilli()
+	lease := time.Now().Add(jobLease(in.BatchCount)).UnixMilli()
 	_, err = tx.ExecContext(ctx, `INSERT INTO novel_go_translation(`+jobColumns+`)
 		VALUES(?,?,?,?,?,?,?,?,?,1,?,1,?,'{}') ON DUPLICATE KEY UPDATE cache_key=cache_key`,
 		key, shared, newID, in.SourceKey, in.Revision, actor, in.Target, in.GlossaryVersion, state, lease, results)
@@ -173,8 +177,16 @@ func (s *Store) Reserve(ctx context.Context, in translation.Reservation) (*trans
 	}
 	// 新規の待機行か、明示再試行で所有権を更新できた行だけを起動する。古い実行は fence で分離する。
 	enqueue := job.ID == newID && job.State == "QUEUED"
-	expired := (job.State == "RUNNING" || job.State == "QUEUED") && job.Lease <= time.Now().UnixMilli()
-	if added == 1 && in.RetryFailed && (expired || job.State == "FAILED" || job.State == "CANCELLED") {
+	if in.RepairID != "" && job.ID != in.RepairID {
+		return nil, false, translation.ErrJobMissing
+	}
+	active := job.State == "RUNNING" || job.State == "QUEUED"
+	expired := active && job.Lease <= time.Now().UnixMilli()
+	// 実行中の別要求に対してはキーの登録ごと戻し、完了後の再送を許可する。
+	if added == 1 && in.RetryFailed && !enqueue && active && !expired {
+		return nil, false, translation.ErrJobActive
+	}
+	if added == 1 && in.RetryFailed && (expired || job.State == "FAILED" || job.State == "PARTIAL" || job.State == "CANCELLED") {
 		_, err = tx.ExecContext(ctx, `UPDATE novel_go_translation SET state='QUEUED',fence=fence+1,lease_until=?,
 			event_sequence=event_sequence+1 WHERE cache_key=?`, lease, key)
 		if err != nil {

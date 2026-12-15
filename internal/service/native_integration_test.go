@@ -126,7 +126,8 @@ func TestNativeNovelWithoutCore(t *testing.T) {
 	var failNext atomic.Bool
 	source := nativeFixtureSource(t, fixture, &sourceCalls)
 	defer source.Close()
-	model := nativeFixtureModel(t, &modelCalls, &failNext)
+	releaseFailure := make(chan struct{}, 1)
+	model := nativeFixtureModel(t, &modelCalls, &failNext, releaseFailure)
 	defer model.Close()
 	tts, calls := nativeFixtureTTS(t, opus)
 	defer tts.Close()
@@ -196,8 +197,13 @@ func TestNativeNovelWithoutCore(t *testing.T) {
 	failed := call("POST", address+"/translations", auth, en)
 	assert(failed, 200, "")
 	enID := nativeJobSnapshot(t, failed.body).ID
-	pollNative(t, ctx, func() nativeResponse { return call("GET", address+"/translations/"+enID, auth, nil) }, "FAILED")
+
+	// 未完了の間は進行中を通知し、失敗確定後に同じ要求キーで復旧を開始できる。
 	repair := map[string]any{"revision": fixture.Source.Revision, "idempotencyKey": "en-repair"}
+	inProgress := call("POST", address+"/translations/"+enID+"/repair", auth, repair)
+	releaseFailure <- struct{}{}
+	assert(inProgress, 409, "TRANSLATION_IN_PROGRESS")
+	pollNative(t, ctx, func() nativeResponse { return call("GET", address+"/translations/"+enID, auth, nil) }, "FAILED")
 	assert(call("POST", address+"/translations/"+enID+"/repair", auth, repair), 200, "")
 	pollNative(t, ctx, func() nativeResponse { return call("GET", address+"/translations/"+enID, auth, nil) }, "SUCCEEDED")
 	if modelCalls.Load() != 3 || sourceCalls.Load() != 4 {
@@ -473,7 +479,7 @@ func nativeFixtureSource(t *testing.T, f nativeBaseline, calls *atomic.Int32) *h
 
 // nativeFixtureModel は指定の形式と認証を確認し、入力されたセグメント ID を保持した翻訳を返す合成アダプターを作る。
 // 故障フラグが立っていれば次の有効な要求を 503 にしてフラグを消費する。
-func nativeFixtureModel(t *testing.T, calls *atomic.Int32, fail *atomic.Bool) *httptest.Server {
+func nativeFixtureModel(t *testing.T, calls *atomic.Int32, fail *atomic.Bool, release <-chan struct{}) *httptest.Server {
 	t.Helper()
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var in nativeTranslationInput
@@ -486,6 +492,12 @@ func nativeFixtureModel(t *testing.T, calls *atomic.Int32, fail *atomic.Bool) *h
 		// 無効な入力は故障フラグを消費しないよう、有効な入力を検証した後で故障を注入する。
 		calls.Add(1)
 		if fail.Swap(false) {
+			// 処理時間に依存せず、先行する復旧要求の照会が終わるまで応答を保留する。
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
 			http.Error(w, "mock failure", 503)
 			return
 		}
