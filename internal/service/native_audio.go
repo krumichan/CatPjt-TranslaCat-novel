@@ -35,8 +35,18 @@ type nativePlayback struct {
 	Target       *string `json:"targetLanguage"`
 	Voice        string  `json:"voice"`
 	BufferMs     int     `json:"bufferMs,omitempty"`
-	Attempt      int     `json:"retryAttempt,omitempty"`
+	Attempt      *int    `json:"retryAttempt,omitempty"`
 	AfterSegment string  `json:"afterSegmentId,omitempty"`
+}
+
+// playbackRequest は試行番号の明示を検知する。省略した旧クライアントは同じ初回キーのまま完了を待つ。
+func (in nativePlayback) playbackRequest() preparationRequest {
+	request := preparationRequest{Revision: in.Revision, Voice: in.Voice, BufferMs: in.BufferMs}
+	if in.Attempt != nil {
+		request.Attempt = *in.Attempt
+		request.poll = true
+	}
+	return request
 }
 
 // nativeParts は発行前後で同一の SHA-256 と part identity を生成する。
@@ -329,9 +339,7 @@ func (n *nativeNovel) playback(ctx context.Context, auth http.Header, ep episode
 
 		// 先行準備と同じ冪等キー・合成枠を共有し、保存後に通常のチェックサム検証を通す。
 		var prepared preparedAudio
-		prepared, err = n.preparer.obtain(ctx, auth, ep, preparationRequest{
-			Revision: in.Revision, Voice: in.Voice, BufferMs: in.BufferMs, Attempt: in.Attempt,
-		}, item)
+		prepared, err = n.preparer.obtain(ctx, auth, ep, in.playbackRequest(), item)
 		if err == nil {
 			row, data, err = n.playableAsset(ctx, item)
 			if prepared.disposition != "ready" {
