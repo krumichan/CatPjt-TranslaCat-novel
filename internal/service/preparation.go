@@ -22,6 +22,10 @@ const (
 	preparedModel      = "qwen3-tts-0.6b-base-int4"
 	preparedFormat     = "audio/ogg"
 	preparationTimeout = 90 * time.Second
+
+	// Core の 40 秒制限に達する前に待機だけを区切る。再接続しても作業の期限は更新しない。
+	playbackWait      = 18 * time.Second
+	playbackReconnect = 4 * time.Second
 )
 
 var (
@@ -84,6 +88,7 @@ type preparationRequest struct {
 	LookAhead int    `json:"lookAhead"`
 	BufferMs  int    `json:"bufferMs"`
 	Attempt   int    `json:"retryAttempt"`
+	poll      bool
 }
 
 type partResult struct {
@@ -278,6 +283,11 @@ func hash(text string) string {
 
 // obtain は同じ資産への合成を結合し、接続が残る間は他の呼び出しのために続行する。
 func (p *preparation) obtain(ctx context.Context, auth http.Header, ep episode, in preparationRequest, item part) (preparedAudio, error) {
+	if err := ctx.Err(); err != nil {
+		return preparedAudio{}, err
+	}
+
+	// 合成・保存は同じ資産につき一度だけ起動し、再照会では元の作業に参加する。
 	p.mu.Lock()
 	work := p.pending[item.Identity]
 	if work == nil {
@@ -304,13 +314,32 @@ func (p *preparation) obtain(ctx context.Context, auth http.Header, ep episode, 
 		work.promotion <- in.BufferMs
 	}
 	p.mu.Unlock()
-	defer p.leave(item.Identity, work)
+	// 明示的な区間再生の照会だけに中間応答を返す。管理用の準備と旧クライアントは従来どおり待つ。
+	grace := 300 * time.Millisecond
+	defer func() { p.leave(item.Identity, work, grace) }()
+	var wake <-chan time.Time
+	if in.poll {
+		timer := time.NewTimer(playbackWait)
+		defer timer.Stop()
+		wake = timer.C
+	}
 
 	select {
 	case <-ctx.Done():
 		return preparedAudio{}, ctx.Err()
 	case <-work.done:
 		return work.result, work.err
+	case <-wake:
+		// 同時に完了・切断した場合は再接続を要求しない。
+		select {
+		case <-ctx.Done():
+			return preparedAudio{}, ctx.Err()
+		case <-work.done:
+			return work.result, work.err
+		default:
+			grace = playbackReconnect
+			return preparedAudio{}, &failure{http.StatusConflict, "NOVEL_SHARED_TTS_PENDING", true}
+		}
 	}
 }
 
@@ -332,7 +361,7 @@ func (p *preparation) awaitExisting(ctx context.Context, identity string) (bool,
 }
 
 // leave はシーク直後の短い再接続期間を確保し、待ち手がいない試行だけを中断する。
-func (p *preparation) leave(identity string, work *flight) {
+func (p *preparation) leave(identity string, work *flight, grace time.Duration) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.pending[identity] != work {
@@ -342,10 +371,13 @@ func (p *preparation) leave(identity string, work *flight) {
 	if work.waiters != 0 {
 		return
 	}
-	timer := time.AfterFunc(300*time.Millisecond, func() {
+
+	// 再照会で既に置き換えたタイマーが、後続の待機期間中に作業を取り消さないようにする。
+	var timer *time.Timer
+	timer = time.AfterFunc(grace, func() {
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		if p.pending[identity] == work && work.waiters == 0 {
+		if p.pending[identity] == work && work.waiters == 0 && work.idleTimer == timer {
 			work.cancel()
 		}
 	})

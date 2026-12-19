@@ -325,7 +325,8 @@ func (n *nativeNovel) audioRoute(c *gin.Context, ep episode, actor int64) (any, 
 		in.Voice = "marin"
 	}
 	if in.Index < 0 || in.Index > 4095 || in.BufferMs < 0 || in.BufferMs > 3_600_000 ||
-		in.Attempt < 0 || in.Attempt > 31 || !routeID.MatchString(in.Segment) || !sourceRevision.MatchString(in.Revision) ||
+		(in.Attempt != nil && (*in.Attempt < 0 || *in.Attempt > 31)) ||
+		!routeID.MatchString(in.Segment) || !sourceRevision.MatchString(in.Revision) ||
 		(in.AfterSegment != "" && (!routeID.MatchString(in.AfterSegment) || !narration.SharedVoice(in.Voice))) {
 		return nil, &failure{400, "NOVEL_REQUEST_INVALID", false}
 	}
