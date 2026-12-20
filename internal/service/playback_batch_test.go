@@ -263,7 +263,7 @@ func TestBatchCancelledReceipt(t *testing.T) {
 	in, store := batchFixture()
 	client := &ttsClient{}
 	job := ttsJob{State: "cancelled", Format: "opus", ID: fixtureTTSID}
-	_, _, err := client.awaitChunk(t.Context(), "same-key", ttsJobRequest{}, nil, nil, job)
+	_, _, err := client.awaitChunk(t.Context(), "same-key", ttsJobRequest{}, nil, nil, job, time.Now())
 	var terminal *failure
 	if !errors.As(err, &terminal) || terminal.status != 503 ||
 		terminal.code != "NOVEL_SHARED_TTS_JOB_TERMINAL" || !terminal.retryable {

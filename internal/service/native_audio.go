@@ -70,6 +70,29 @@ func nativeParts(ep episode, source nativeSource, voice string) []part {
 	return parts
 }
 
+// playbackParts は単一文の保存・再生で回全体を再分割せず、同じ生成規則で必要なキーだけを返す。
+// 先読みでは空白行を取り除いた直前の文も含め、複数パートを飛び越えないようにする。
+func playbackParts(ep episode, source nativeSource, voice, segment string, withPrevious bool) []part {
+	for i := range source.Segments {
+		if source.Segments[i].ID != segment {
+			continue
+		}
+
+		start := i
+		if withPrevious {
+			for start > 0 {
+				start--
+				if storyLength(source.Segments[start].Plain) > 0 {
+					break
+				}
+			}
+		}
+		source.Segments = source.Segments[start : i+1]
+		return nativeParts(ep, source, voice)
+	}
+	return nil
+}
+
 // plan は BE 用 JWT を現在時刻で検証した後、Go 所有の原文と音声計画を返す。
 func (n *nativeNovel) plan(ctx context.Context, auth http.Header, ep episode, voice string) (plan, error) {
 	if _, denied := n.actor(ctx, auth.Get("Authorization")); denied != nil {
@@ -176,7 +199,7 @@ func (n *nativeNovel) persistPrepared(ctx context.Context, ep episode, in native
 	if source.Revision != in.Revision {
 		return nil, &failure{409, "SOURCE_REVISION_CHANGED", false}
 	}
-	items := nativeParts(ep, source, in.Voice)
+	items := playbackParts(ep, source, in.Voice, in.Segment, false)
 	index := partPosition(items, in.Segment, in.Index)
 	if index < 0 {
 		return nil, &failure{404, "SEGMENT_NOT_FOUND", false}
@@ -350,7 +373,7 @@ func (n *nativeNovel) playback(ctx context.Context, auth http.Header, ep episode
 	if !show && n.preparer == nil {
 		return nil, &failure{409, "NOVEL_QWEN_AUDIO_NOT_PREPARED", false}
 	}
-	items := nativeParts(ep, source, in.Voice)
+	items := playbackParts(ep, source, in.Voice, in.Segment, in.AfterSegment != "")
 	pos := partPosition(items, in.Segment, in.Index)
 	if pos < 0 {
 		return nil, &failure{409, "NOVEL_QWEN_AUDIO_NOT_PREPARED", false}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"sync"
+	"time"
 )
 
 // batchSynthesizer は一括受付後も各音声を独立して待機・保存できる合成元。
@@ -76,12 +77,22 @@ func (t *ttsClient) submitBatch(ctx context.Context, parts []synthesisRequest) (
 	ready := make(chan struct{})
 	open := sync.OnceFunc(func() { close(ready) })
 	readers := make(chan struct{}, 2)
+	firstCheck := time.Now().Add(ttsPollInterval)
+	var turn <-chan struct{} = ready
 	for i, job := range reply.Items {
 		sent := input.Items[i]
 		if sent.Key != job.Key || !ttsJobID.MatchString(job.ID) || job.Format != "opus" || seen[job.ID] {
 			return nil, invalid
 		}
 		seen[job.ID] = true
+
+		// 先頭の解放後は未完了の近い文から二枠に入れる。完了済みの受付には待機を追加しない。
+		var gate <-chan struct{}
+		var admitted chan struct{}
+		if i > 0 && (job.State == "running" || job.State == "queued") {
+			gate, admitted = turn, make(chan struct{})
+			turn = admitted
+		}
 
 		// 受付後の照会、ダウンロードと取消は単発時と同一の契約を使う。
 		receive[i] = func() (opusSynthesis, error) {
@@ -96,9 +107,9 @@ func (t *ttsClient) submitBatch(ctx context.Context, parts []synthesisRequest) (
 						notify()
 					}
 				}
-			} else if job.State == "running" || job.State == "queued" {
+			} else if gate != nil {
 				select {
-				case <-ready:
+				case <-gate:
 				case <-ctx.Done():
 				}
 			}
@@ -109,7 +120,12 @@ func (t *ttsClient) submitBatch(ctx context.Context, parts []synthesisRequest) (
 				defer func() { <-readers }()
 			case <-ctx.Done():
 			}
-			result, _, err := t.awaitChunk(ctx, sent.Key, sent.ttsJobRequest, part.promote, part.providerReady, job.ttsJob)
+			if admitted != nil {
+				close(admitted)
+			}
+			result, _, err := t.awaitChunk(
+				ctx, sent.Key, sent.ttsJobRequest, part.promote, part.providerReady, job.ttsJob, firstCheck,
+			)
 			return result, err
 		}
 	}
