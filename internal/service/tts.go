@@ -17,11 +17,12 @@ import (
 )
 
 const (
-	ttsJobsPath  = "/internal/v1/tts/jobs"
-	ttsTextLimit = 160
-	ttsOpusLimit = narration.OpusLimit
-	ttsPCMLimit  = 24_000_000
-	ttsLowBuffer = 10_000
+	ttsJobsPath     = "/internal/v1/tts/jobs"
+	ttsTextLimit    = 160
+	ttsOpusLimit    = narration.OpusLimit
+	ttsPCMLimit     = 24_000_000
+	ttsLowBuffer    = 10_000
+	ttsPollInterval = 200 * time.Millisecond
 )
 
 var ttsJobID = regexp.MustCompile(`^[a-f0-9]{32}$`)
@@ -148,12 +149,13 @@ func (t *ttsClient) chunk(
 		return opusSynthesis{}, input.BufferMs, err
 	}
 
-	return t.awaitChunk(ctx, key, input, promote, release, job)
+	return t.awaitChunk(ctx, key, input, promote, release, job, time.Now().Add(ttsPollInterval))
 }
 
 // awaitChunk は検証済みの受付 ID を追跡し、取消と引き上げを当該区間に限定する。
 func (t *ttsClient) awaitChunk(
-	ctx context.Context, key string, input ttsJobRequest, promote <-chan int, release func(), job ttsJob,
+	ctx context.Context, key string, input ttsJobRequest, promote <-chan int,
+	release func(), job ttsJob, firstCheck time.Time,
 ) (opusSynthesis, int, error) {
 	var err error
 	// 受付時点で完了済みのジョブは、過去に成功した冪等キーも含むため新規合成に数えない。
@@ -169,6 +171,8 @@ func (t *ttsClient) awaitChunk(
 		}
 	}()
 
+	// 初回だけ受付後に経過した時間を差し引く。二回目以降の間隔と絶対期限は変えない。
+	delay := time.Until(firstCheck)
 	for {
 		switch job.State {
 		case "succeeded":
@@ -188,7 +192,11 @@ func (t *ttsClient) awaitChunk(
 		}
 
 		// 低い再生バッファを検知した場合に限り、同じキーで順番を昇格させる。
-		timer := time.NewTimer(200 * time.Millisecond)
+		if ctx.Err() != nil {
+			return opusSynthesis{}, input.BufferMs, ctx.Err()
+		}
+		timer := time.NewTimer(delay)
+		delay = ttsPollInterval
 		select {
 		case <-ctx.Done():
 			timer.Stop()
