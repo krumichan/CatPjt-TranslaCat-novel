@@ -148,6 +148,14 @@ func (t *ttsClient) chunk(
 		return opusSynthesis{}, input.BufferMs, err
 	}
 
+	return t.awaitChunk(ctx, key, input, promote, release, job)
+}
+
+// awaitChunk は検証済みの受付 ID を追跡し、取消と引き上げを当該区間に限定する。
+func (t *ttsClient) awaitChunk(
+	ctx context.Context, key string, input ttsJobRequest, promote <-chan int, release func(), job ttsJob,
+) (opusSynthesis, int, error) {
+	var err error
 	// 受付時点で完了済みのジョブは、過去に成功した冪等キーも含むため新規合成に数えない。
 	wasPending := job.State == "queued" || job.State == "running"
 
@@ -319,7 +327,9 @@ func (t *ttsClient) request(ctx context.Context, method, path, key string, body 
 	r.Header.Set("Authorization", "Bearer "+t.token)
 	if method == http.MethodPost {
 		r.Header.Set("Content-Type", "application/json")
-		r.Header.Set("Idempotency-Key", key)
+		if key != "" {
+			r.Header.Set("Idempotency-Key", key)
+		}
 	}
 
 	// 呼び出し元の期限や取消はそのまま返し、接続先の障害は再試行可能な失敗に変換する。
