@@ -195,6 +195,92 @@ func TestBatchJoinAndSeek(t *testing.T) {
 	})
 }
 
+// TestBatchDelayedRejoin は中間応答後の通信が 4 秒を超えても同じ一括合成に戻れることを確認する。
+func TestBatchDelayedRejoin(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		in, store := batchFixture()
+		speech := &batchSpeech{firstDelay: 48 * time.Second}
+		p := newPreparation(t.Context(), store, speech)
+		item := store.current.Parts[0]
+
+		// 4.12 秒後の再照会と、さらに遅い再照会で古いタイマーが作業を中止しないことを確認する。
+		for _, gap := range []time.Duration{4120 * time.Millisecond, 6500 * time.Millisecond} {
+			_, err := p.obtain(t.Context(), fixtureAuth(), fixtureEpisode, in, item)
+			var pending *failure
+			if !errors.As(err, &pending) || pending.code != "NOVEL_SHARED_TTS_PENDING" {
+				t.Fatalf("poll = %v", err)
+			}
+			time.Sleep(gap)
+			synctest.Wait()
+			if speech.cancelled != 0 || len(p.pending) != 4 {
+				t.Fatalf("gap=%v cancelled=%d pending=%d", gap, speech.cancelled, len(p.pending))
+			}
+		}
+
+		// 再接続回数にかかわらず全区間を一度だけ確定する。
+		got, err := p.obtain(t.Context(), fixtureAuth(), fixtureEpisode, in, item)
+		if err != nil || got.batchSize != 4 || !got.fresh {
+			t.Fatalf("result=%+v err=%v", got, err)
+		}
+		time.Sleep(4 * time.Second)
+		synctest.Wait()
+		if len(speech.sent) != 1 || len(speech.called) != 0 || len(store.uploads) != 4 || len(p.pending) != 0 {
+			t.Fatal("duplicate or incomplete batch")
+		}
+	})
+}
+
+// TestBatchReconnectDeadline は再照会時に 90 秒の絶対期限を延長しないことを確認する。
+func TestBatchReconnectDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		in, store := batchFixture()
+		speech := &batchSpeech{firstDelay: 95 * time.Second}
+		p := newPreparation(t.Context(), store, speech)
+		item := store.current.Parts[0]
+		start := time.Now()
+
+		// 各 18 秒の応答後に 11 秒を費やしても同じ受付に合流する。
+		for range 3 {
+			_, err := p.obtain(t.Context(), fixtureAuth(), fixtureEpisode, in, item)
+			var pending *failure
+			if !errors.As(err, &pending) || pending.code != "NOVEL_SHARED_TTS_PENDING" {
+				t.Fatalf("poll = %v", err)
+			}
+			time.Sleep(11 * time.Second)
+		}
+
+		_, err := p.obtain(t.Context(), fixtureAuth(), fixtureEpisode, in, item)
+		synctest.Wait()
+		if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != 90*time.Second ||
+			len(speech.sent) != 1 || speech.cancelled != 4 || len(p.pending) != 0 || len(store.uploads) != 0 {
+			t.Fatalf("err=%v elapsed=%v attempts=%d cancelled=%d", err, time.Since(start), len(speech.sent), speech.cancelled)
+		}
+	})
+}
+
+// TestBatchCancelledReceipt は再読込で返った取消済みの受付をポーリングせず、明示的な再試行と区別する。
+func TestBatchCancelledReceipt(t *testing.T) {
+	in, store := batchFixture()
+	client := &ttsClient{}
+	job := ttsJob{State: "cancelled", Format: "opus", ID: fixtureTTSID}
+	_, _, err := client.awaitChunk(t.Context(), "same-key", ttsJobRequest{}, nil, nil, job)
+	var terminal *failure
+	if !errors.As(err, &terminal) || terminal.status != 503 ||
+		terminal.code != "NOVEL_SHARED_TTS_JOB_TERMINAL" || !terminal.retryable {
+		t.Fatalf("cancelled job = %v", err)
+	}
+
+	// 利用者が再試行した場合だけその一文の試行番号を使い、元の一括要求を再送しない。
+	speech := &batchSpeech{}
+	p := newPreparation(t.Context(), store, speech)
+	in.Attempt = 1
+	_, err = p.obtain(t.Context(), fixtureAuth(), fixtureEpisode, in, store.current.Parts[0])
+	if err != nil || len(speech.sent) != 0 || len(speech.called) != 1 ||
+		speech.called[0] != store.current.Parts[0].Text || len(store.uploads) != 1 {
+		t.Fatalf("explicit retry err=%v batches=%d calls=%d", err, len(speech.sent), len(speech.called))
+	}
+}
+
 // TestBatchPollAndCancel は再照会の猶予と接続の消失を区別し、停止時に委任を残さない。
 func TestBatchPollAndCancel(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -213,7 +299,7 @@ func TestBatchPollAndCancel(t *testing.T) {
 		defer cancel()
 		done := make(chan error, 1)
 		go func() { _, err := p.obtain(ctx, fixtureAuth(), fixtureEpisode, in, parts[1]); done <- err }()
-		time.Sleep(5 * time.Second)
+		time.Sleep(13 * time.Second)
 		synctest.Wait()
 		if len(speech.sent) != 1 || speech.cancelled != 0 {
 			t.Fatal("premature cancellation")
@@ -222,7 +308,12 @@ func TestBatchPollAndCancel(t *testing.T) {
 		if err := <-done; !errors.Is(err, context.Canceled) {
 			t.Fatal(err)
 		}
-		time.Sleep(time.Second)
+		time.Sleep(299 * time.Millisecond)
+		synctest.Wait()
+		if len(p.pending) != 4 || speech.cancelled != 0 {
+			t.Fatal("explicit cancellation grace lost")
+		}
+		time.Sleep(time.Millisecond)
 		synctest.Wait()
 		if len(p.pending) != 0 || speech.cancelled != 4 || len(store.uploads) > 0 {
 			t.Fatal("cancelled work leaked")

@@ -96,7 +96,12 @@ func TestPlaybackWaitAbandoned(t *testing.T) {
 		}
 
 		// 画面が閉じて再接続しない場合、未完了音声を発行しない。
-		time.Sleep(5 * time.Second)
+		time.Sleep(12*time.Second - time.Millisecond)
+		synctest.Wait()
+		if speech.cancelled != 0 || len(p.pending) != 1 {
+			t.Fatal("reconnect grace ended early")
+		}
+		time.Sleep(time.Millisecond)
 		synctest.Wait()
 		if speech.cancelled != 1 || len(store.uploads) != 0 || len(p.pending) != 0 {
 			t.Fatal("abandoned synthesis was kept")
