@@ -310,7 +310,7 @@ func (n *nativeNovel) glossaryWriteRoute(c *gin.Context, ep episode, actor int64
 	return n.saveGlossary(c.Request.Context(), ep, actor, target, in.Expected, in.Terms)
 }
 
-// audioRoute は選択済み音声と現在の先読み量を検証し、その一片の取得・生成だけを要求する。
+// audioRoute は明示された再生区間と原文の一括候補を検証し、指定された一片だけを返す。
 func (n *nativeNovel) audioRoute(c *gin.Context, ep episode, actor int64) (any, error) {
 	// JSON と翻訳先を確認し、省略時の音声と再生区間の範囲を確定する。
 	var in nativePlayback
@@ -327,6 +327,7 @@ func (n *nativeNovel) audioRoute(c *gin.Context, ep episode, actor int64) (any, 
 	if in.Index < 0 || in.Index > 4095 || in.BufferMs < 0 || in.BufferMs > 3_600_000 ||
 		(in.Attempt != nil && (*in.Attempt < 0 || *in.Attempt > 31)) ||
 		!routeID.MatchString(in.Segment) || !sourceRevision.MatchString(in.Revision) ||
+		!in.validBatchHint() ||
 		(in.AfterSegment != "" && (!routeID.MatchString(in.AfterSegment) || !narration.SharedVoice(in.Voice))) {
 		return nil, &failure{400, "NOVEL_REQUEST_INVALID", false}
 	}

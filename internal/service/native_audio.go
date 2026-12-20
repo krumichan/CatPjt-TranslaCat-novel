@@ -28,15 +28,16 @@ type nativeUpload struct {
 
 // nativePlayback は表示中の版、区間、分割番号、言語と音声プロファイルを指定する。
 type nativePlayback struct {
-	Revision     string  `json:"revision"`
-	Segment      string  `json:"segmentId"`
-	Language     string  `json:"language"`
-	Index        int     `json:"partIndex"`
-	Target       *string `json:"targetLanguage"`
-	Voice        string  `json:"voice"`
-	BufferMs     int     `json:"bufferMs,omitempty"`
-	Attempt      *int    `json:"retryAttempt,omitempty"`
-	AfterSegment string  `json:"afterSegmentId,omitempty"`
+	Revision     string   `json:"revision"`
+	Segment      string   `json:"segmentId"`
+	Language     string   `json:"language"`
+	Index        int      `json:"partIndex"`
+	Target       *string  `json:"targetLanguage"`
+	Voice        string   `json:"voice"`
+	BufferMs     int      `json:"bufferMs,omitempty"`
+	Attempt      *int     `json:"retryAttempt,omitempty"`
+	AfterSegment string   `json:"afterSegmentId,omitempty"`
+	BatchNext    []string `json:"batchNextSegmentIds,omitempty"`
 }
 
 // playbackRequest は試行番号の明示を検知する。省略した旧クライアントは同じ初回キーのまま完了を待つ。
@@ -45,6 +46,7 @@ func (in nativePlayback) playbackRequest() preparationRequest {
 	if in.Attempt != nil {
 		request.Attempt = *in.Attempt
 		request.poll = true
+		request.batchNext = in.BatchNext
 	}
 	return request
 }
@@ -88,7 +90,7 @@ func (n *nativeNovel) audioPlan(ctx context.Context, ep episode, voice string) (
 	// 現在の原文から資産キーを生成してから保存状態を読む。各パートの READY と回全体の公開は別に返す。
 	items := nativeParts(ep, source, voice)
 	if len(items) > 0 {
-		err = n.markReadyParts(ctx, items)
+		err = n.markReadyParts(ctx, source.Revision, items)
 		if err != nil {
 			return plan{}, err
 		}
@@ -100,10 +102,10 @@ func (n *nativeNovel) audioPlan(ctx context.Context, ep episode, voice string) (
 }
 
 // markReadyParts は既存資産の準備状態を計画に反映し、再生順を維持する。
-func (n *nativeNovel) markReadyParts(ctx context.Context, items []part) error {
-	identities := make([]string, len(items))
-	for i := range items {
-		identities[i] = items[i].Identity
+func (n *nativeNovel) markReadyParts(ctx context.Context, revision string, items []part) error {
+	identities := make([]string, 0, 2*len(items))
+	for _, item := range items {
+		identities = append(identities, item.Identity, item.joinedKey(revision))
 	}
 
 	// 保存済み状態を一度だけ取得し、計画上の各キーに結果を反映する。
@@ -113,16 +115,18 @@ func (n *nativeNovel) markReadyParts(ctx context.Context, items []part) error {
 	}
 	for i := range items {
 		items[i].Ready = ready[items[i].Identity]
+		items[i].joinedReady = ready[identities[2*i+1]]
 	}
 	return nil
 }
 
 // verifiedPlayback は同じ合成処理の終了までしか保持しない読み戻し結果。別の要求のキャッシュにはしない。
 type verifiedPlayback struct {
-	actor int64
-	asset narration.PreparedAsset
-	key   string
-	data  []byte
+	joined bool
+	actor  int64
+	asset  narration.PreparedAsset
+	key    string
+	data   []byte
 }
 
 // upload は管理用の準備要求を保存し、読み戻したバイト列を保持しない。
@@ -141,7 +145,7 @@ func (n *nativeNovel) uploadVerified(
 	}
 
 	// 先行した別の試行が READY の場合は、従来どおり配信時にオブジェクトを検証する。
-	verified := &verifiedPlayback{actor: actor}
+	verified := &verifiedPlayback{actor: actor, joined: item.joined}
 	in := nativeUpload{revision, item.Segment, item.Index, voice, item.TextHash, data, preparedFormat}
 	_, err := n.persistPrepared(ctx, ep, in, verified)
 	if err != nil || verified.data == nil {
@@ -185,6 +189,11 @@ func (n *nativeNovel) persistPrepared(ctx context.Context, ep episode, in native
 	duration, valid := narration.OpusDuration(in.Data)
 	if !valid {
 		return nil, &failure{422, "AUDIO_PREPARATION_OPUS_INVALID", false}
+	}
+
+	// クライアント指定のキーは受け付けず、検証済みの現在版から結合クリップの保存先を求める。
+	if verified != nil && verified.joined {
+		item.Identity = item.joinedKey(in.Revision)
 	}
 
 	// すでに成功した同一 identity は再保存せず、永続ストアの整合性だけを確かめる。
@@ -356,7 +365,7 @@ func (n *nativeNovel) playback(ctx context.Context, auth http.Header, ep episode
 		predecessor = &items[pos-1]
 	}
 
-	row, data, err := n.playableAsset(ctx, item)
+	row, data, err := n.playbackAsset(ctx, item, in.Revision)
 	disposition := "shared-hit"
 	fresh := false
 	timings := map[string]any{}
@@ -381,6 +390,11 @@ func (n *nativeNovel) playback(ctx context.Context, auth http.Header, ep episode
 		prepared, err = n.preparer.obtain(ctx, auth, ep, request, item)
 		if err == nil {
 			row, data, err = n.playbackAfterUpload(ctx, ep, actor, in.Revision, item, prepared.verified)
+			if prepared.batchSize > 1 {
+				timings["batchSize"] = prepared.batchSize
+				timings["batchCharacters"] = prepared.batchCharacters
+				timings["batchPosition"] = prepared.batchPosition
+			}
 			if prepared.disposition != "ready" {
 				disposition = "GENERATED"
 				fresh = prepared.fresh
@@ -429,10 +443,14 @@ func (n *nativeNovel) waitForReadAheadPredecessor(ctx context.Context, identity 
 func (n *nativeNovel) playbackAfterUpload(
 	ctx context.Context, ep episode, actor int64, revision string, item part, verified *verifiedPlayback,
 ) (nativeAsset, []byte, error) {
+	if verified != nil && verified.joined && verified.asset.Identity == item.joinedKey(revision) &&
+		actor > 0 && actor == verified.actor && verified.asset.SourceKey == ep.sourceKey() && verified.asset.Revision == revision {
+		item.Identity = verified.asset.Identity
+	}
 	if verified == nil || actor <= 0 || actor != verified.actor ||
 		verified.asset.SourceKey != ep.sourceKey() || verified.asset.Revision != revision ||
 		verified.asset.Identity != item.Identity {
-		return n.playableAsset(ctx, item)
+		return n.playbackAsset(ctx, item, revision)
 	}
 
 	// DB の現在行、原文版、退会状態は同じ読み取り時点で確認する。
@@ -455,6 +473,18 @@ func (n *nativeNovel) playbackAfterUpload(
 		return row, verified.data, nil
 	}
 	data, err := n.verifyAsset(ctx, item.Identity, row)
+	return row, data, err
+}
+
+// playbackAsset は従来の共有キーを優先し、未準備の時だけ同じ原文版・出現位置の結合音声を調べる。
+// 一時的な R2・DB 障害を未準備として扱わない。対象はヒントの有無に依存しない。
+func (n *nativeNovel) playbackAsset(ctx context.Context, item part, revision string) (nativeAsset, []byte, error) {
+	row, data, err := n.playableAsset(ctx, item)
+	var missing *failure
+	if item.Index == 0 && errors.As(err, &missing) && missing.code == "NOVEL_QWEN_AUDIO_NOT_PREPARED" {
+		item.Identity = item.joinedKey(revision)
+		return n.playableAsset(ctx, item)
+	}
 	return row, data, err
 }
 

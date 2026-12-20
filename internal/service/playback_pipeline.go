@@ -12,12 +12,13 @@ import (
 // playbackFlight は一つの明示的な再生要求が後続一件に通知する合成段階。
 // ready は GPU 処理の完了のみを表す。保存完了は従来の flight.done と DB で確認する。
 type playbackFlight struct {
-	segment   string
-	revision  string
-	previous  string
-	ready     chan struct{}
-	stopped   <-chan struct{}
-	listeners int // preparation.mu で保護する所有者の接続数。
+	segment        string
+	revision       string
+	previous       string
+	previousJoined string
+	ready          chan struct{}
+	stopped        <-chan struct{}
+	listeners      int // preparation.mu で保護する所有者の接続数。
 }
 
 // readAheadUnavailable は新しい合成を受け付けていない場合だけ返す。
@@ -45,8 +46,11 @@ func (p *preparation) canOverlap(work *flight) bool {
 }
 
 // savedPredecessor は現在の共有キーで確定した行を確認し、DB 障害と未保存を分ける。
-func (n *nativeNovel) savedPredecessor(ctx context.Context, identity string) (bool, error) {
+func (n *nativeNovel) savedPredecessor(ctx context.Context, identity, joined string) (bool, error) {
 	row, err := n.audioStore.Get(ctx, identity)
+	if joined != "" && (errors.Is(err, narration.ErrAssetMissing) || err == nil && row.State != "READY") {
+		row, err = n.audioStore.Get(ctx, joined)
+	}
 	if errors.Is(err, narration.ErrAssetMissing) {
 		return false, nil
 	}
@@ -55,7 +59,7 @@ func (n *nativeNovel) savedPredecessor(ctx context.Context, identity string) (bo
 
 // playbackPredecessor は同時に送った二つの要求が逆順に届いたときだけ登録を短く待つ。
 // 前の作業を作ったり、待ち手を増やしたり、合成枠を予約したりしない。
-func (n *nativeNovel) playbackPredecessor(ctx context.Context, identity string) (*flight, error) {
+func (n *nativeNovel) playbackPredecessor(ctx context.Context, identity, joined string) (*flight, error) {
 	const registrationWindow = 750 * time.Millisecond
 	timer := time.NewTimer(registrationWindow)
 	defer timer.Stop()
@@ -72,7 +76,7 @@ func (n *nativeNovel) playbackPredecessor(ctx context.Context, identity string) 
 		}
 		if first {
 			first = false
-			if saved, err := n.savedPredecessor(ctx, identity); err != nil || saved {
+			if saved, err := n.savedPredecessor(ctx, identity, joined); err != nil || saved {
 				return nil, err
 			}
 		}
@@ -83,7 +87,7 @@ func (n *nativeNovel) playbackPredecessor(ctx context.Context, identity string) 
 			return nil, ctx.Err()
 		case <-registered:
 		case <-timer.C:
-			if saved, err := n.savedPredecessor(ctx, identity); err != nil || saved {
+			if saved, err := n.savedPredecessor(ctx, identity, joined); err != nil || saved {
 				return nil, err
 			}
 			return nil, readAheadUnavailable()
@@ -100,10 +104,11 @@ func (n *nativeNovel) awaitPlayback(
 		return n.waitForReadAheadPredecessor(ctx, previous.Identity)
 	}
 	in.previous = previous.Identity
+	in.previousJoined = previous.joinedKey(in.Revision)
 	in.waitUntil = time.Now().Add(playbackWait)
 	wait, cancel := context.WithDeadline(ctx, in.waitUntil)
 	defer cancel()
-	work, err := n.playbackPredecessor(wait, previous.Identity)
+	work, err := n.playbackPredecessor(wait, previous.Identity, in.previousJoined)
 	if err != nil || work == nil {
 		return err
 	}
@@ -132,7 +137,7 @@ func (n *nativeNovel) awaitPlayback(
 			// A → B → C の場合、A が READY になるまでは B の合成通知で C を始めない。
 			signal = nil
 			if source.previous != "" {
-				saved, err := n.savedPredecessor(wait, source.previous)
+				saved, err := n.savedPredecessor(wait, source.previous, source.previousJoined)
 				if err != nil {
 					return err
 				}

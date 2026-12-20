@@ -67,12 +67,14 @@ func parseEpisode(path string) (episode, bool) {
 }
 
 type part struct {
-	Segment  string `json:"segmentId"`
-	Index    int    `json:"partIndex"`
-	Text     string `json:"text"`
-	TextHash string `json:"textSha256"`
-	Identity string `json:"identity"`
-	Ready    bool   `json:"ready"`
+	joined      bool   // 許可された一括処理で保存する場合だけ有効。
+	joinedReady bool   // 単独音声の準備・公開計画とは区別する。
+	Segment     string `json:"segmentId"`
+	Index       int    `json:"partIndex"`
+	Text        string `json:"text"`
+	TextHash    string `json:"textSha256"`
+	Identity    string `json:"identity"`
+	Ready       bool   `json:"ready"`
 }
 
 type plan struct {
@@ -82,18 +84,20 @@ type plan struct {
 }
 
 type preparationRequest struct {
-	Revision  string `json:"revision"`
-	Segment   string `json:"segmentId"`
-	Index     int    `json:"partIndex"`
-	Voice     string `json:"voice"`
-	LookAhead int    `json:"lookAhead"`
-	BufferMs  int    `json:"bufferMs"`
-	Attempt   int    `json:"retryAttempt"`
-	poll      bool
-	waitUntil time.Time
-	previous  string
-	overlap   *flight
-	actor     int64 // nativeAuthority が検証した再生要求の利用者。JSON からは受け付けない。
+	Revision       string `json:"revision"`
+	Segment        string `json:"segmentId"`
+	Index          int    `json:"partIndex"`
+	Voice          string `json:"voice"`
+	LookAhead      int    `json:"lookAhead"`
+	BufferMs       int    `json:"bufferMs"`
+	Attempt        int    `json:"retryAttempt"`
+	poll           bool
+	batchNext      []string
+	waitUntil      time.Time
+	previous       string
+	previousJoined string
+	overlap        *flight
+	actor          int64 // nativeAuthority が検証した再生要求の利用者。JSON からは受け付けない。
 }
 
 type partResult struct {
@@ -124,12 +128,15 @@ type synthesizer interface {
 
 // preparedAudio は資産の準備結果と、現在の TTS 合成を確認できたかどうかを伝える。
 type preparedAudio struct {
-	verified    *verifiedPlayback
-	disposition string
-	fresh       bool
+	batchSize, batchPosition, batchCharacters int
+	verified                                  *verifiedPlayback
+	disposition                               string
+	fresh                                     bool
 }
 
 type flight struct {
+	scoped    bool // 予約時点から結合候補を同じ文脈の再生に限定する。
+	batch     []*flight
 	playback  *playbackFlight
 	owner     int64
 	auth      http.Header
@@ -158,6 +165,7 @@ type preparation struct {
 	speech     synthesizer
 	mu         sync.Mutex
 	pending    map[string]*flight
+	finished   uint64 // 計画取得中に別の作業が完了したかを確認する。
 	registered chan struct{}
 	slots      chan struct{}
 }
@@ -308,6 +316,12 @@ func (p *preparation) obtain(ctx context.Context, auth http.Header, ep episode, 
 	// 合成・保存は同じ資産につき一度だけ起動し、再照会では元の作業に参加する。
 	p.mu.Lock()
 	work := p.pending[item.Identity]
+	if work != nil && work.scoped && (work.playback == nil || work.playback.segment != item.Segment ||
+		work.playback.revision != in.Revision || in.actor <= 0) {
+		// 旧キーが同じでも別の出現位置や管理用処理には結合音声を渡さず、所有権も更新しない。
+		p.mu.Unlock()
+		return preparedAudio{}, waitForSeparatePlayback(ctx, work, in.waitUntil)
+	}
 	if work == nil {
 		if len(p.pending) >= 16 {
 			p.mu.Unlock()
@@ -321,8 +335,9 @@ func (p *preparation) obtain(ctx context.Context, auth http.Header, ep episode, 
 		}
 		// 所有者と単一パートの出所を固定し、同時に到着した後続要求に登録を伝える。
 		if in.actor > 0 && in.poll && item.Index == 0 {
+			work.scoped = len(in.batchNext) > 0 && in.Attempt == 0
 			work.playback = &playbackFlight{
-				segment: item.Segment, revision: in.Revision, previous: in.previous,
+				segment: item.Segment, revision: in.Revision, previous: in.previous, previousJoined: in.previousJoined,
 				ready: make(chan struct{}), stopped: workCtx.Done(),
 			}
 			close(p.registered)
@@ -333,6 +348,9 @@ func (p *preparation) obtain(ctx context.Context, auth http.Header, ep episode, 
 	} else if in.poll && in.actor > 0 && in.actor == work.owner {
 		// 同じ本人の再照会でのみ短命の委任を更新する。別の利用者は作業を共有しても所有者にはならない。
 		work.auth.Set("Authorization", auth.Get("Authorization"))
+		for _, member := range work.batch {
+			member.auth.Set("Authorization", auth.Get("Authorization"))
+		}
 	}
 	work.waiters++
 	if work.playback != nil && in.actor == work.owner {
@@ -423,7 +441,10 @@ func (p *preparation) leave(identity string, actor int64, work *flight, grace ti
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		if p.pending[identity] == work && work.waiters == 0 && work.idleTimer == timer {
-			work.cancel()
+			work.idleTimer = nil
+			if !work.batchHasDemand() {
+				work.cancel()
+			}
 		}
 	})
 	work.idleTimer = timer
@@ -439,14 +460,11 @@ func (p *preparation) flightAuth(work *flight) http.Header {
 // generate は同じキーを獲得した後に再確認して、すでに完了した準備を再合成しない。
 func (p *preparation) generate(ctx context.Context, work *flight, ep episode, in preparationRequest, item part) {
 	defer work.cancel()
+	grouped := false
 	defer func() {
-		p.mu.Lock()
-		if work.idleTimer != nil {
-			work.idleTimer.Stop()
+		if !grouped {
+			p.completeFlight(item.Identity, work)
 		}
-		delete(p.pending, item.Identity)
-		close(work.done)
-		p.mu.Unlock()
 	}()
 	select {
 	case p.slots <- struct{}{}:
@@ -457,6 +475,9 @@ func (p *preparation) generate(ctx context.Context, work *flight, ep episode, in
 	}
 
 	// 合成枠の取得前に別の処理が同じ資産を保存している場合がある。
+	p.mu.Lock()
+	epoch := p.finished
+	p.mu.Unlock()
 	current, err := p.store.plan(ctx, p.flightAuth(work), ep, in.Voice)
 	if err != nil {
 		work.err = err
@@ -467,7 +488,7 @@ func (p *preparation) generate(ctx context.Context, work *flight, ep episode, in
 		work.err = &failure{409, "SOURCE_REVISION_CONFLICT", false}
 		return
 	}
-	if current.Parts[position].Ready {
+	if current.Parts[position].Ready || in.actor > 0 && current.Parts[position].joinedReady {
 		work.result.disposition = "ready"
 		return
 	}
@@ -477,15 +498,43 @@ func (p *preparation) generate(ctx context.Context, work *flight, ep episode, in
 		work.err = readAheadUnavailable()
 		return
 	}
+	// 現在版の先頭が未準備の場合だけ、クライアントが希望した連続区間を同じ枠で受け付ける。
+	if engine, ok := p.speech.(batchSynthesizer); ok {
+		candidates := playbackCandidates(ep, in, current.Parts[position:])
+		if len(candidates) > 1 {
+			members := p.reserveBatch(ctx, epoch, work, candidates, in)
+			if len(members) > 1 {
+				grouped = true
+				p.synthesizeBatch(ctx, engine, ep, in, candidates[:len(members)], members)
+				return
+			}
+		}
+	}
+
+	// 対象外の音声と単独の区間は従来どおり一件だけを処理する。
+	input := speechInput(work, item, in)
+	audio, err := p.speech.opus(ctx, input)
+	p.storeSynthesis(ctx, work, ep, in, item, audio, err, input.providerReady)
+}
+
+// speechInput は区間単位で優先度・冪等性・通知先を保持する。
+func speechInput(work *flight, item part, in preparationRequest) synthesisRequest {
 	var release func()
 	if work.playback != nil {
 		release = sync.OnceFunc(func() { close(work.playback.ready) })
 	}
 
-	audio, err := p.speech.opus(ctx, synthesisRequest{
+	return synthesisRequest{
 		identity: item.Identity, text: item.Text, voice: in.Voice,
 		bufferMs: in.BufferMs, attempt: in.Attempt, promote: work.promotion, providerReady: release,
-	})
+	}
+}
+
+// storeSynthesis は単独・一括のどちらでも一文ごとに権限と音声を再検証して保存する。
+func (p *preparation) storeSynthesis(
+	ctx context.Context, work *flight, ep episode, in preparationRequest, item part,
+	audio opusSynthesis, err error, release func(),
+) {
 	if err == nil {
 		// 旧 TTS では検証可能な Opus を受け取ってから R2 保存と次の合成を重ねる。
 		if release != nil && ctx.Err() == nil {
