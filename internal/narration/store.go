@@ -25,6 +25,8 @@ var (
 	ErrAssetMissing = errors.New("novel narration asset missing")
 	// ErrAssetBusy は同じキーを他の試行が書き込んでいることを示す。
 	ErrAssetBusy = errors.New("novel narration asset busy")
+	// ErrActorDeleted は保存中に再生者が退会したことを示す。
+	ErrActorDeleted = errors.New("novel narration actor deleted")
 	// ErrRevisionChanged は書き込み対象の版または試行が変わったことを示す。
 	ErrRevisionChanged = errors.New("novel narration revision changed")
 )
@@ -39,6 +41,7 @@ type PreparedAsset struct {
 // Store は共有音声の予約、検証後の確定、欠損と公開を管理する。
 type Store interface {
 	Get(ctx context.Context, key string) (Asset, error)
+	GetForPlayback(ctx context.Context, id, sourceKey, revision string, actor int64) (Asset, error)
 	ReadyIdentities(ctx context.Context, identities []string) (map[string]bool, error)
 	Reserve(ctx context.Context, key string) (Asset, error)
 	MarkReady(ctx context.Context, prepared PreparedAsset) error

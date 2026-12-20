@@ -36,6 +36,34 @@ func (s Store) Get(ctx context.Context, key string) (narration.Asset, error) {
 	return row, err
 }
 
+// GetForPlayback は保存直後の再生に限り、同じ読み取り時点で資産・原文版・退会状態を確認する。
+// 保存済みの試行が入れ替わっている場合に備えて、現在のオブジェクト情報を返す。
+func (s Store) GetForPlayback(ctx context.Context, id, sourceKey, revision string, actor int64) (narration.Asset, error) {
+	var row narration.Asset
+	var current, deleted bool
+	err := s.DB.QueryRowContext(ctx, "SELECT "+assetColumns+`,
+        EXISTS(SELECT 1 FROM novel_go_source_current WHERE source_key=? AND revision=?),
+        EXISTS(SELECT 1 FROM novel_go_deleted_actor WHERE actor_id=?)
+        FROM novel_go_audio_asset WHERE identity_hash=?`, sourceKey, revision, actor, id).Scan(
+		&row.State, &row.Attempts, &row.Lease, &row.Key, &row.Checksum, &row.Bytes, &row.Duration,
+		&current, &deleted,
+	)
+
+	// 別の原文版や退会済みの要求に、合成直後の内容を返さない。
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return narration.Asset{}, narration.ErrAssetMissing
+	case err != nil:
+		return narration.Asset{}, err
+	case deleted:
+		return narration.Asset{}, narration.ErrActorDeleted
+	case !current:
+		return narration.Asset{}, narration.ErrRevisionChanged
+	default:
+		return row, nil
+	}
+}
+
 // ReadyIdentities は一度の照会で準備済みの音声キーを返す。
 func (s Store) ReadyIdentities(ctx context.Context, identities []string) (map[string]bool, error) {
 	args := make([]any, len(identities))

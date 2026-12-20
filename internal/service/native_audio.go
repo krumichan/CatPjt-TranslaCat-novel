@@ -117,20 +117,46 @@ func (n *nativeNovel) markReadyParts(ctx context.Context, items []part) error {
 	return nil
 }
 
-// upload は共用 TTS の成功応答を、原文版・分割位置・音声で識別して保存する。
-// 認証に失敗した場合は保存せず、手動準備と同じストレージ検証に通す。
-func (n *nativeNovel) upload(ctx context.Context, auth http.Header, ep episode, revision, voice string, item part, data []byte) error {
-	if _, denied := n.actor(ctx, auth.Get("Authorization")); denied != nil {
-		return denied
-	}
+// verifiedPlayback は同じ合成処理の終了までしか保持しない読み戻し結果。別の要求のキャッシュにはしない。
+type verifiedPlayback struct {
+	actor int64
+	asset narration.PreparedAsset
+	key   string
+	data  []byte
+}
 
-	// 認証が成功してから、原文と断片の識別情報を付けて共通の準備済み音声経路へ渡す。
-	_, err := n.savePrepared(ctx, ep, nativeUpload{revision, item.Segment, item.Index, voice, item.TextHash, data, preparedFormat})
+// upload は管理用の準備要求を保存し、読み戻したバイト列を保持しない。
+func (n *nativeNovel) upload(ctx context.Context, auth http.Header, ep episode, revision, voice string, item part, data []byte) error {
+	_, err := n.uploadVerified(ctx, auth, ep, revision, voice, item, data)
 	return err
 }
 
-// savePrepared は現在リビジョン、CRC、内容ハッシュと attempt を確認してから READY を確定する。
+// uploadVerified は保存時の権限を検証し、新しい試行を確定したときだけ読み戻し結果を返す。
+func (n *nativeNovel) uploadVerified(
+	ctx context.Context, auth http.Header, ep episode, revision, voice string, item part, data []byte,
+) (*verifiedPlayback, error) {
+	actor, denied := n.actor(ctx, auth.Get("Authorization"))
+	if denied != nil {
+		return nil, denied
+	}
+
+	// 先行した別の試行が READY の場合は、従来どおり配信時にオブジェクトを検証する。
+	verified := &verifiedPlayback{actor: actor}
+	in := nativeUpload{revision, item.Segment, item.Index, voice, item.TextHash, data, preparedFormat}
+	_, err := n.persistPrepared(ctx, ep, in, verified)
+	if err != nil || verified.data == nil {
+		return nil, err
+	}
+	return verified, nil
+}
+
+// savePrepared は管理用のアップロードに従来の保存結果だけを返す。
 func (n *nativeNovel) savePrepared(ctx context.Context, ep episode, in nativeUpload) (map[string]string, error) {
+	return n.persistPrepared(ctx, ep, in, nil)
+}
+
+// persistPrepared は現在リビジョン、CRC、内容ハッシュと attempt を確認してから READY を確定する。
+func (n *nativeNovel) persistPrepared(ctx context.Context, ep episode, in nativeUpload, verified *verifiedPlayback) (map[string]string, error) {
 	if !narration.SharedVoice(in.Voice) {
 		return nil, &failure{400, "NOVEL_AUDIO_VOICE_INVALID", false}
 	}
@@ -176,27 +202,38 @@ func (n *nativeNovel) savePrepared(ctx context.Context, ep episode, in nativeUpl
 		return map[string]string{"identity": item.Identity, "cacheDisposition": "shared-hit"}, nil
 	}
 
-	// 永続ストアへ書いた直後に読み戻す。実際に取得できる同じバイト列だけを READY の候補にする。
-	if err = n.objects.Put(ctx, asset.Key, in.Data); err != nil {
-		return nil, &failure{503, "NOVEL_AUDIO_STORE_UNAVAILABLE", true}
-	}
-	content, err := n.objects.Get(ctx, asset.Key)
-	if err != nil || !bytes.Equal(content, in.Data) {
-		return nil, &failure{503, "NOVEL_AUDIO_STORE_UNAVAILABLE", true}
-	}
-
-	// 保存中に原文が切り替わった場合や試行が交代した場合は、古いオブジェクトを READY にしない。
-	err = n.audioStore.MarkReady(ctx, narration.PreparedAsset{
+	// 試行番号を固定し、同じ保存処理で確認した内容だけを再生用に渡す。
+	prepared := narration.PreparedAsset{
 		Identity: item.Identity, SourceKey: ep.sourceKey(), Revision: in.Revision,
 		Attempt: asset.Attempts, Checksum: hash(string(in.Data)), Bytes: len(in.Data), Duration: duration,
-	})
-	if errors.Is(err, narration.ErrRevisionChanged) {
-		return nil, &failure{409, "SOURCE_REVISION_CHANGED", false}
 	}
-	if err != nil {
+	if err := n.commitPrepared(ctx, prepared, asset.Key, in.Data, verified); err != nil {
 		return nil, err
 	}
 	return map[string]string{"identity": item.Identity, "cacheDisposition": "shared-prepared"}, nil
+}
+
+// commitPrepared は書き込み後の全バイトを照合し、DB が同じ版・試行を確定した場合だけ結果を残す。
+func (n *nativeNovel) commitPrepared(
+	ctx context.Context, prepared narration.PreparedAsset, key string, data []byte, verified *verifiedPlayback,
+) error {
+	if err := n.objects.Put(ctx, key, data); err != nil {
+		return &failure{503, "NOVEL_AUDIO_STORE_UNAVAILABLE", true}
+	}
+	content, err := n.objects.Get(ctx, key)
+	if err != nil || !bytes.Equal(content, data) {
+		return &failure{503, "NOVEL_AUDIO_STORE_UNAVAILABLE", true}
+	}
+
+	// DB の更新に失敗した場合は読み戻し済みでも配信しない。
+	err = n.audioStore.MarkReady(ctx, prepared)
+	if errors.Is(err, narration.ErrRevisionChanged) {
+		return &failure{409, "SOURCE_REVISION_CHANGED", false}
+	}
+	if err == nil && verified != nil {
+		verified.asset, verified.key, verified.data = prepared, key, content
+	}
+	return err
 }
 
 // verifyAsset は R2 と同じキーのファイルからチェックサム、サイズを照合する。
@@ -325,10 +362,12 @@ func (n *nativeNovel) playback(ctx context.Context, auth http.Header, ep episode
 	timings := map[string]any{}
 	var missing *failure
 	if n.preparer != nil && errors.As(err, &missing) && missing.code == "NOVEL_QWEN_AUDIO_NOT_PREPARED" {
+		request := in.playbackRequest()
+		request.actor = actor
 		if predecessor != nil {
-			// 直前の保存を待つ時間は、この片そのものの取得時間と区別する。
+			// 先行要求の待ち時間と今回の合成時間を分けて計測する。
 			start := time.Now()
-			if err := n.waitForReadAheadPredecessor(ctx, predecessor.Identity); err != nil {
+			if err := n.awaitPlayback(ctx, &request, *predecessor, item); err != nil {
 				return nil, err
 			}
 			if err := ctx.Err(); err != nil {
@@ -339,11 +378,9 @@ func (n *nativeNovel) playback(ctx context.Context, auth http.Header, ep episode
 
 		// 先行準備と同じ冪等キー・合成枠を共有し、保存後に通常のチェックサム検証を通す。
 		var prepared preparedAudio
-		request := in.playbackRequest()
-		request.actor = actor
 		prepared, err = n.preparer.obtain(ctx, auth, ep, request, item)
 		if err == nil {
-			row, data, err = n.playableAsset(ctx, item)
+			row, data, err = n.playbackAfterUpload(ctx, ep, actor, in.Revision, item, prepared.verified)
 			if prepared.disposition != "ready" {
 				disposition = "GENERATED"
 				fresh = prepared.fresh
@@ -364,7 +401,7 @@ func (n *nativeNovel) playback(ctx context.Context, auth http.Header, ep episode
 	return reply, nil
 }
 
-// waitForReadAheadPredecessor は先の要求が保存した資産だけを待ち、この要求から先の合成を作らない。
+// waitForReadAheadPredecessor は再照会に未対応の要求だけに従来の保存待ちと制限時間を適用する。
 func (n *nativeNovel) waitForReadAheadPredecessor(ctx context.Context, identity string) error {
 	// 遅い最初の合成を次の音声要求の通信期限に重ね続けない。期限内に準備できなければ通常取得へ戻す。
 	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -385,6 +422,40 @@ func (n *nativeNovel) waitForReadAheadPredecessor(ctx context.Context, identity 
 		return &failure{409, "NOVEL_AUDIO_READ_AHEAD_UNAVAILABLE", false}
 	}
 	return err
+}
+
+// playbackAfterUpload は同じ利用者・原文版・保存試行の読み戻しだけを再利用する。
+// 別の利用者の相乗りや既存の資産には通常のストア照合を適用する。
+func (n *nativeNovel) playbackAfterUpload(
+	ctx context.Context, ep episode, actor int64, revision string, item part, verified *verifiedPlayback,
+) (nativeAsset, []byte, error) {
+	if verified == nil || actor <= 0 || actor != verified.actor ||
+		verified.asset.SourceKey != ep.sourceKey() || verified.asset.Revision != revision ||
+		verified.asset.Identity != item.Identity {
+		return n.playableAsset(ctx, item)
+	}
+
+	// DB の現在行、原文版、退会状態は同じ読み取り時点で確認する。
+	row, err := n.audioStore.GetForPlayback(ctx, item.Identity, ep.sourceKey(), revision, actor)
+	switch {
+	case errors.Is(err, narration.ErrActorDeleted):
+		return row, nil, &failure{403, "ACCOUNT_UNAVAILABLE", false}
+	case errors.Is(err, narration.ErrRevisionChanged):
+		return row, nil, &failure{409, "SOURCE_REVISION_CHANGED", false}
+	case errors.Is(err, narration.ErrAssetMissing) || err == nil && row.State != "READY":
+		return row, nil, &failure{409, "NOVEL_QWEN_AUDIO_NOT_PREPARED", false}
+	case err != nil:
+		return row, nil, err
+	}
+
+	// 試行やバイト列が一致しなければ現在の DB 行から読み直す。古い読み戻しで READY を解除しない。
+	saved := verified.asset
+	if row.Attempts == saved.Attempt && row.Key == verified.key && row.Bytes == saved.Bytes &&
+		row.Checksum == saved.Checksum && len(verified.data) == row.Bytes && hash(string(verified.data)) == row.Checksum {
+		return row, verified.data, nil
+	}
+	data, err := n.verifyAsset(ctx, item.Identity, row)
+	return row, data, err
 }
 
 // playableAsset は READY の資産だけを読み、欠損と一時的なストレージ障害を区別する。

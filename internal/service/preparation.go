@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"translacat/novel/internal/narration"
 
 	"github.com/gin-gonic/gin"
 )
@@ -89,6 +90,9 @@ type preparationRequest struct {
 	BufferMs  int    `json:"bufferMs"`
 	Attempt   int    `json:"retryAttempt"`
 	poll      bool
+	waitUntil time.Time
+	previous  string
+	overlap   *flight
 	actor     int64 // nativeAuthority が検証した再生要求の利用者。JSON からは受け付けない。
 }
 
@@ -109,17 +113,24 @@ type audioStore interface {
 	upload(context.Context, http.Header, episode, string, string, part, []byte) error
 }
 
+// playbackUploader は保存直後の読み戻し結果を同じ再生処理にだけ引き渡せる保存先。
+type playbackUploader interface {
+	uploadVerified(context.Context, http.Header, episode, string, string, part, []byte) (*verifiedPlayback, error)
+}
+
 type synthesizer interface {
 	opus(context.Context, synthesisRequest) (opusSynthesis, error)
 }
 
 // preparedAudio は資産の準備結果と、現在の TTS 合成を確認できたかどうかを伝える。
 type preparedAudio struct {
+	verified    *verifiedPlayback
 	disposition string
 	fresh       bool
 }
 
 type flight struct {
+	playback  *playbackFlight
 	owner     int64
 	auth      http.Header
 	done      chan struct{}
@@ -142,17 +153,21 @@ type failure struct {
 func (e *failure) Error() string { return e.code }
 
 type preparation struct {
-	ctx     context.Context
-	store   audioStore
-	speech  synthesizer
-	mu      sync.Mutex
-	pending map[string]*flight
-	slots   chan struct{}
+	ctx        context.Context
+	store      audioStore
+	speech     synthesizer
+	mu         sync.Mutex
+	pending    map[string]*flight
+	registered chan struct{}
+	slots      chan struct{}
 }
 
 // newPreparation は同一共有資産の処理を結合し、同時合成を上限内に抑える。
 func newPreparation(ctx context.Context, store audioStore, speech synthesizer) *preparation {
-	return &preparation{ctx: ctx, store: store, speech: speech, pending: map[string]*flight{}, slots: make(chan struct{}, 2)}
+	return &preparation{
+		ctx: ctx, store: store, speech: speech, pending: map[string]*flight{},
+		registered: make(chan struct{}), slots: make(chan struct{}, 2),
+	}
 }
 
 // serve は既存の管理者権限で許可された、限定された範囲の準備だけを行う。
@@ -304,6 +319,15 @@ func (p *preparation) obtain(ctx context.Context, auth http.Header, ep episode, 
 			done: make(chan struct{}), cancel: cancel,
 			bufferMs: in.BufferMs, promotion: make(chan int, 1),
 		}
+		// 所有者と単一パートの出所を固定し、同時に到着した後続要求に登録を伝える。
+		if in.actor > 0 && in.poll && item.Index == 0 {
+			work.playback = &playbackFlight{
+				segment: item.Segment, revision: in.Revision, previous: in.previous,
+				ready: make(chan struct{}), stopped: workCtx.Done(),
+			}
+			close(p.registered)
+			p.registered = make(chan struct{})
+		}
 		p.pending[item.Identity] = work
 		go p.generate(workCtx, work, ep, in, item)
 	} else if in.poll && in.actor > 0 && in.actor == work.owner {
@@ -311,6 +335,9 @@ func (p *preparation) obtain(ctx context.Context, auth http.Header, ep episode, 
 		work.auth.Set("Authorization", auth.Get("Authorization"))
 	}
 	work.waiters++
+	if work.playback != nil && in.actor == work.owner {
+		work.playback.listeners++
+	}
 	if work.idleTimer != nil {
 		work.idleTimer.Stop()
 		work.idleTimer = nil
@@ -326,10 +353,15 @@ func (p *preparation) obtain(ctx context.Context, auth http.Header, ep episode, 
 	p.mu.Unlock()
 	// 明示的な区間再生の照会だけに中間応答を返す。管理用の準備と旧クライアントは従来どおり待つ。
 	grace := 300 * time.Millisecond
-	defer func() { p.leave(item.Identity, work, grace) }()
+	defer func() { p.leave(item.Identity, in.actor, work, grace) }()
 	var wake <-chan time.Time
 	if in.poll {
-		timer := time.NewTimer(playbackWait)
+		// 先行待ちと自分の待ちを一つの応答期限に収める。
+		duration := playbackWait
+		if !in.waitUntil.IsZero() {
+			duration = min(duration, time.Until(in.waitUntil))
+		}
+		timer := time.NewTimer(duration)
 		defer timer.Stop()
 		wake = timer.C
 	}
@@ -371,13 +403,16 @@ func (p *preparation) awaitExisting(ctx context.Context, identity string) (bool,
 }
 
 // leave はシーク直後の短い再接続期間を確保し、待ち手がいない試行だけを中断する。
-func (p *preparation) leave(identity string, work *flight, grace time.Duration) {
+func (p *preparation) leave(identity string, actor int64, work *flight, grace time.Duration) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.pending[identity] != work {
 		return
 	}
 	work.waiters--
+	if work.playback != nil && actor == work.owner {
+		work.playback.listeners--
+	}
 	if work.waiters != 0 {
 		return
 	}
@@ -437,15 +472,37 @@ func (p *preparation) generate(ctx context.Context, work *flight, ep episode, in
 		return
 	}
 
-	// Spring のアップロードで現 revision、権限、音声検証、DB/R2 永続化を確定する。
+	// 枠の待機と計画の取得中に先行要求が失敗・中断した場合は新しく接収しない。
+	if in.overlap != nil && !p.canOverlap(in.overlap) {
+		work.err = readAheadUnavailable()
+		return
+	}
+	var release func()
+	if work.playback != nil {
+		release = sync.OnceFunc(func() { close(work.playback.ready) })
+	}
+
 	audio, err := p.speech.opus(ctx, synthesisRequest{
 		identity: item.Identity, text: item.Text, voice: in.Voice,
-		bufferMs: in.BufferMs, attempt: in.Attempt, promote: work.promotion,
+		bufferMs: in.BufferMs, attempt: in.Attempt, promote: work.promotion, providerReady: release,
 	})
 	if err == nil {
+		// 旧 TTS では検証可能な Opus を受け取ってから R2 保存と次の合成を重ねる。
+		if release != nil && ctx.Err() == nil {
+			if _, valid := narration.OpusDuration(audio.data); valid {
+				release()
+			}
+		}
+
 		// 合成中に最初の委任が失効し得るため、計画時の認証情報を持ち越さない。
-		err = p.store.upload(ctx, p.flightAuth(work), ep, in.Revision, in.Voice, item, audio.data)
+		auth := p.flightAuth(work)
+		if store, ok := p.store.(playbackUploader); ok && in.actor > 0 {
+			work.result.verified, err = store.uploadVerified(ctx, auth, ep, in.Revision, in.Voice, item, audio.data)
+		} else {
+			err = p.store.upload(ctx, auth, ep, in.Revision, in.Voice, item, audio.data)
+		}
 	}
 	work.err = err
-	work.result = preparedAudio{disposition: "generated", fresh: audio.fresh && err == nil}
+	work.result.disposition = "generated"
+	work.result.fresh = audio.fresh && err == nil
 }
