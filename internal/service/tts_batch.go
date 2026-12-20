@@ -1,0 +1,90 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+)
+
+// batchSynthesizer は一括受付後も各音声を独立して待機・保存できる合成元。
+type batchSynthesizer interface {
+	submitBatch(context.Context, []synthesisRequest) ([]awaitAudio, error)
+}
+
+// awaitAudio は登録済みの一件を一度だけ回収する。取り消しもその ID に限定する。
+type awaitAudio func() (opusSynthesis, error)
+
+type ttsBatchItem struct {
+	Key string `json:"key"`
+	ttsJobRequest
+}
+
+type ttsBatchRequest struct {
+	Items []ttsBatchItem `json:"items"`
+}
+
+type ttsBatchReply struct {
+	Items []struct {
+		Key string `json:"key"`
+		ttsJob
+	} `json:"items"`
+}
+
+// submitBatch は結合内容に対応する区間単位の冪等キーを使い、受付エラー時に個別送信で再課金しない。
+func (t *ttsClient) submitBatch(ctx context.Context, parts []synthesisRequest) ([]awaitAudio, error) {
+	deadline, ok := ctx.Deadline()
+	if !ok || len(parts) < 2 || len(parts) > maxPlaybackBatch {
+		return nil, &failure{400, "NOVEL_REQUEST_INVALID", false}
+	}
+
+	// 予約済みの単一パートを同じ締切で渡す。一括要求の再照会も同じキーで解決する。
+	input := ttsBatchRequest{Items: make([]ttsBatchItem, len(parts))}
+	for i, part := range parts {
+		input.Items[i] = ttsBatchItem{
+			Key: fmt.Sprintf("%s:%d:0", part.identity, part.attempt),
+			ttsJobRequest: ttsJobRequest{
+				Text: part.text, Language: "ja", Voice: part.voice, Speed: 1,
+				Mode: "playback", BufferMs: part.bufferMs, DeadlineMs: deadline.UnixMilli(),
+			},
+		}
+	}
+
+	body, err := json.Marshal(input)
+	if err != nil {
+		return nil, err
+	}
+	res, err := t.request(ctx, http.MethodPost, ttsJobsPath+"/batch", "", body)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusAccepted {
+		return nil, ttsFailure(res.StatusCode)
+	}
+
+	// 全件の対応関係が確定するまで一件も取り込まない。応答順の入れ替えと ID の重複を拒否する。
+	invalid := &failure{502, "NOVEL_SHARED_TTS_RESPONSE_INVALID", false}
+	var reply ttsBatchReply
+	data, err := readBounded(res.Body, 64<<10)
+	if err != nil || json.Unmarshal(data, &reply) != nil || len(reply.Items) != len(parts) {
+		return nil, invalid
+	}
+	seen := make(map[string]bool, len(parts))
+	receive := make([]awaitAudio, len(parts))
+	for i, job := range reply.Items {
+		sent := input.Items[i]
+		if sent.Key != job.Key || !ttsJobID.MatchString(job.ID) || job.Format != "opus" || seen[job.ID] {
+			return nil, invalid
+		}
+		seen[job.ID] = true
+
+		// 受付後の照会、ダウンロードと取消は単発時と同一の契約を使う。
+		receive[i] = func() (opusSynthesis, error) {
+			part := parts[i]
+			result, _, err := t.awaitChunk(ctx, sent.Key, sent.ttsJobRequest, part.promote, part.providerReady, job.ttsJob)
+			return result, err
+		}
+	}
+	return receive, nil
+}
