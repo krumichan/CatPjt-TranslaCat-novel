@@ -245,8 +245,24 @@ func (t *ttsClient) submit(ctx context.Context, key string, input ttsJobRequest)
 	return ttsJobResponse(res, "", http.StatusOK, http.StatusAccepted)
 }
 
-// status は受付済みのジョブを GET で照会する。200 の応答で照会 ID と Opus 形式を確認できる場合だけ状態を返す。
+// status は一時的な照会障害だけを同じ受付 ID で再確認する。再送や締切の更新はしない。
 func (t *ttsClient) status(ctx context.Context, path, id string) (ttsJob, error) {
+	for attempt := 0; ; attempt++ {
+		job, err := t.statusOnce(ctx, path, id)
+		var problem *failure
+		if attempt == 2 || !errors.As(err, &problem) || problem.code != "NOVEL_SHARED_TTS_UNAVAILABLE" {
+			return job, err
+		}
+		select {
+		case <-ctx.Done():
+			return ttsJob{}, ctx.Err()
+		case <-time.After((400 * time.Millisecond) << attempt):
+		}
+	}
+}
+
+// statusOnce は GET の 200 応答で照会 ID と Opus 形式を確認できる場合だけ状態を返す。
+func (t *ttsClient) statusOnce(ctx context.Context, path, id string) (ttsJob, error) {
 	res, err := t.request(ctx, http.MethodGet, path, "", nil)
 	if err != nil {
 		return ttsJob{}, err

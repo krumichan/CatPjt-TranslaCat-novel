@@ -98,6 +98,7 @@ type preparationRequest struct {
 	previous       string
 	previousJoined string
 	overlap        *flight
+	resume         *flight
 	actor          int64 // nativeAuthority が検証した再生要求の利用者。JSON からは受け付けない。
 }
 
@@ -317,6 +318,16 @@ func (p *preparation) obtain(ctx context.Context, auth http.Header, ep episode, 
 	// 合成・保存は同じ資産につき一度だけ起動し、再照会では元の作業に参加する。
 	p.mu.Lock()
 	work := p.pending[item.Identity]
+	if resumed := in.resume; resumed != nil && resumed != work {
+		// 照合直後に完了した作業の結果だけを返し、別の作業や新規合成には進まない。
+		p.mu.Unlock()
+		select {
+		case <-resumed.done:
+			return resumed.result, resumed.err
+		case <-ctx.Done():
+			return preparedAudio{}, ctx.Err()
+		}
+	}
 	if work != nil && work.scoped && (work.playback == nil || work.playback.segment != item.Segment ||
 		work.playback.revision != in.Revision || in.actor <= 0) {
 		// 旧キーが同じでも別の出現位置や管理用処理には結合音声を渡さず、所有権も更新しない。
@@ -504,11 +515,14 @@ func (p *preparation) generate(ctx context.Context, work *flight, ep episode, in
 		candidates := playbackCandidates(ep, in, current.Parts[position:])
 		if len(candidates) > 1 {
 			members := p.reserveBatch(ctx, epoch, work, candidates, in)
-			if len(members) > 1 {
-				grouped = true
-				p.synthesizeBatch(ctx, engine, ep, in, candidates[:len(members)], members)
+			if len(members) == 0 {
+				// 競合中の別キーによる単独合成を防ぎ、次の照会で保存済みの範囲を再評価する。
+				work.err = &failure{http.StatusConflict, "NOVEL_SHARED_TTS_PENDING", true}
 				return
 			}
+			grouped = true
+			p.synthesizeBatch(ctx, engine, ep, in, candidates, members)
+			return
 		}
 	}
 
