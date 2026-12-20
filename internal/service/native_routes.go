@@ -334,7 +334,7 @@ func (n *nativeNovel) audioRoute(c *gin.Context, ep episode, actor int64) (any, 
 	// 共有対応の音声だけ先に検索する。未準備以外の障害を個人音声で覆い隠さない。
 	ctx := c.Request.Context()
 	if narration.SharedVoice(in.Voice) {
-		result, err := n.playback(ctx, c.Request.Header, ep, in)
+		result, err := n.playback(ctx, c.Request.Header, ep, actor, in)
 		var problem *failure
 		if n.preparer != nil || !errors.As(err, &problem) || problem.code != "NOVEL_QWEN_AUDIO_NOT_PREPARED" {
 			return result, err
