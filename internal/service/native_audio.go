@@ -143,7 +143,7 @@ func (n *nativeNovel) markReadyParts(ctx context.Context, revision string, items
 	return nil
 }
 
-// verifiedPlayback は同じ合成処理の終了までしか保持しない読み戻し結果。別の要求のキャッシュにはしない。
+// verifiedPlayback は保存時の読み戻し結果。未配信の結合後続だけ同一利用者の初回取得まで短く保持する。
 type verifiedPlayback struct {
 	joined bool
 	actor  int64
@@ -333,6 +333,7 @@ func (n *nativeNovel) publishAudio(ctx context.Context, ep episode, revision, vo
 // playback は現在版の日本語 Opus 一片を返す。共用 TTS が設定されたときだけ不足分を作成する。
 // 版の変更と一時ストレージ障害はそのまま返し、別の本文や形式で合成しない。
 func (n *nativeNovel) playback(ctx context.Context, auth http.Header, ep episode, actor int64, in nativePlayback) (map[string]any, error) {
+	started := time.Now()
 	if !narration.SharedVoice(in.Voice) {
 		return nil, &failure{400, "NOVEL_AUDIO_VOICE_INVALID", false}
 	}
@@ -388,10 +389,11 @@ func (n *nativeNovel) playback(ctx context.Context, auth http.Header, ep episode
 		predecessor = &items[pos-1]
 	}
 
-	row, data, err := n.playbackAsset(ctx, item, in.Revision)
+	// 単発の保存済み音声を優先し、未配信の後続は現在行を再検証してから渡す。
+	timings := map[string]any{}
+	row, data, err := n.listenerAsset(ctx, ep, actor, item, in, timings)
 	disposition := "shared-hit"
 	fresh := false
-	timings := map[string]any{}
 	var missing *failure
 	if n.preparer != nil && errors.As(err, &missing) && missing.code == "NOVEL_QWEN_AUDIO_NOT_PREPARED" {
 		request := in.playbackRequest()
@@ -410,8 +412,10 @@ func (n *nativeNovel) playback(ctx context.Context, auth http.Header, ep episode
 
 		// 先行準備と同じ冪等キー・合成枠を共有し、保存後に通常のチェックサム検証を通す。
 		var prepared preparedAudio
+		timings["beforeObtainMs"] = time.Since(started).Milliseconds()
 		prepared, err = n.preparer.obtain(ctx, auth, ep, request, item)
 		if err == nil {
+			timings["obtainDoneMs"] = time.Since(started).Milliseconds()
 			row, data, err = n.playbackAfterUpload(ctx, ep, actor, in.Revision, item, prepared.verified)
 			if prepared.batchSize > 1 {
 				timings["batchSize"] = prepared.batchSize
@@ -427,6 +431,7 @@ func (n *nativeNovel) playback(ctx context.Context, auth http.Header, ep episode
 	if err != nil {
 		return nil, err
 	}
+	timings["deliveryMs"] = time.Since(started).Milliseconds()
 	reply := map[string]any{"revision": in.Revision, "segmentId": in.Segment, "language": "ja", "partIndex": in.Index,
 		"partCount": segments, "audioBase64": data, "contentType": preparedFormat, "durationSeconds": row.Duration,
 		"provider": "qwen", "model": preparedModel, "audioPolicyVersion": in.Voice + "-v1|" + preparedModel,

@@ -166,6 +166,7 @@ func (p *preparation) completeFlight(identity string, work *flight) {
 		work.idleTimer.Stop()
 	}
 	delete(p.pending, identity)
+	p.keepFollower(work)
 	p.finished++
 	close(work.done)
 }
