@@ -109,12 +109,18 @@ type audioStore interface {
 	upload(context.Context, http.Header, episode, string, string, part, []byte) error
 }
 
+// playbackUploader は保存直後の読み戻し結果を同じ再生処理にだけ引き渡せる保存先。
+type playbackUploader interface {
+	uploadVerified(context.Context, http.Header, episode, string, string, part, []byte) (*verifiedPlayback, error)
+}
+
 type synthesizer interface {
 	opus(context.Context, synthesisRequest) (opusSynthesis, error)
 }
 
 // preparedAudio は資産の準備結果と、現在の TTS 合成を確認できたかどうかを伝える。
 type preparedAudio struct {
+	verified    *verifiedPlayback
 	disposition string
 	fresh       bool
 }
@@ -437,15 +443,21 @@ func (p *preparation) generate(ctx context.Context, work *flight, ep episode, in
 		return
 	}
 
-	// Spring のアップロードで現 revision、権限、音声検証、DB/R2 永続化を確定する。
+	// 保存前に現 revision と権限を再確認する。保存時の読み戻し結果は再生要求だけで使う。
 	audio, err := p.speech.opus(ctx, synthesisRequest{
 		identity: item.Identity, text: item.Text, voice: in.Voice,
 		bufferMs: in.BufferMs, attempt: in.Attempt, promote: work.promotion,
 	})
 	if err == nil {
 		// 合成中に最初の委任が失効し得るため、計画時の認証情報を持ち越さない。
-		err = p.store.upload(ctx, p.flightAuth(work), ep, in.Revision, in.Voice, item, audio.data)
+		auth := p.flightAuth(work)
+		if store, ok := p.store.(playbackUploader); ok && in.actor > 0 {
+			work.result.verified, err = store.uploadVerified(ctx, auth, ep, in.Revision, in.Voice, item, audio.data)
+		} else {
+			err = p.store.upload(ctx, auth, ep, in.Revision, in.Voice, item, audio.data)
+		}
 	}
 	work.err = err
-	work.result = preparedAudio{disposition: "generated", fresh: audio.fresh && err == nil}
+	work.result.disposition = "generated"
+	work.result.fresh = audio.fresh && err == nil
 }
