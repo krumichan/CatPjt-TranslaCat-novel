@@ -263,7 +263,7 @@ func (n *nativeNovel) publishAudio(ctx context.Context, ep episode, revision, vo
 
 // playback は現在版の日本語 Opus 一片を返す。共用 TTS が設定されたときだけ不足分を作成する。
 // 版の変更と一時ストレージ障害はそのまま返し、別の本文や形式で合成しない。
-func (n *nativeNovel) playback(ctx context.Context, auth http.Header, ep episode, in nativePlayback) (map[string]any, error) {
+func (n *nativeNovel) playback(ctx context.Context, auth http.Header, ep episode, actor int64, in nativePlayback) (map[string]any, error) {
 	if !narration.SharedVoice(in.Voice) {
 		return nil, &failure{400, "NOVEL_AUDIO_VOICE_INVALID", false}
 	}
@@ -339,7 +339,9 @@ func (n *nativeNovel) playback(ctx context.Context, auth http.Header, ep episode
 
 		// 先行準備と同じ冪等キー・合成枠を共有し、保存後に通常のチェックサム検証を通す。
 		var prepared preparedAudio
-		prepared, err = n.preparer.obtain(ctx, auth, ep, in.playbackRequest(), item)
+		request := in.playbackRequest()
+		request.actor = actor
+		prepared, err = n.preparer.obtain(ctx, auth, ep, request, item)
 		if err == nil {
 			row, data, err = n.playableAsset(ctx, item)
 			if prepared.disposition != "ready" {

@@ -89,6 +89,7 @@ type preparationRequest struct {
 	BufferMs  int    `json:"bufferMs"`
 	Attempt   int    `json:"retryAttempt"`
 	poll      bool
+	actor     int64 // nativeAuthority が検証した再生要求の利用者。JSON からは受け付けない。
 }
 
 type partResult struct {
@@ -119,6 +120,8 @@ type preparedAudio struct {
 }
 
 type flight struct {
+	owner     int64
+	auth      http.Header
 	done      chan struct{}
 	result    preparedAudio
 	err       error
@@ -296,9 +299,16 @@ func (p *preparation) obtain(ctx context.Context, auth http.Header, ep episode, 
 			return preparedAudio{}, &failure{503, "NOVEL_AUDIO_PREPARATION_BUSY", true}
 		}
 		workCtx, cancel := context.WithTimeout(p.ctx, preparationTimeout)
-		work = &flight{done: make(chan struct{}), cancel: cancel, bufferMs: in.BufferMs, promotion: make(chan int, 1)}
+		work = &flight{
+			owner: in.actor, auth: auth.Clone(),
+			done: make(chan struct{}), cancel: cancel,
+			bufferMs: in.BufferMs, promotion: make(chan int, 1),
+		}
 		p.pending[item.Identity] = work
-		go p.generate(workCtx, work, auth.Clone(), ep, in, item)
+		go p.generate(workCtx, work, ep, in, item)
+	} else if in.poll && in.actor > 0 && in.actor == work.owner {
+		// 同じ本人の再照会でのみ短命の委任を更新する。別の利用者は作業を共有しても所有者にはならない。
+		work.auth.Set("Authorization", auth.Get("Authorization"))
 	}
 	work.waiters++
 	if work.idleTimer != nil {
@@ -384,8 +394,15 @@ func (p *preparation) leave(identity string, work *flight, grace time.Duration) 
 	work.idleTimer = timer
 }
 
+// flightAuth は検証済みの最新の委任を取り出す。保存先で期限と退会状態を再検証する間はロックを保持しない。
+func (p *preparation) flightAuth(work *flight) http.Header {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return work.auth.Clone()
+}
+
 // generate は同じキーを獲得した後に再確認して、すでに完了した準備を再合成しない。
-func (p *preparation) generate(ctx context.Context, work *flight, auth http.Header, ep episode, in preparationRequest, item part) {
+func (p *preparation) generate(ctx context.Context, work *flight, ep episode, in preparationRequest, item part) {
 	defer work.cancel()
 	defer func() {
 		p.mu.Lock()
@@ -405,7 +422,7 @@ func (p *preparation) generate(ctx context.Context, work *flight, auth http.Head
 	}
 
 	// 合成枠の取得前に別の処理が同じ資産を保存している場合がある。
-	current, err := p.store.plan(ctx, auth, ep, in.Voice)
+	current, err := p.store.plan(ctx, p.flightAuth(work), ep, in.Voice)
 	if err != nil {
 		work.err = err
 		return
@@ -426,7 +443,8 @@ func (p *preparation) generate(ctx context.Context, work *flight, auth http.Head
 		bufferMs: in.BufferMs, attempt: in.Attempt, promote: work.promotion,
 	})
 	if err == nil {
-		err = p.store.upload(ctx, auth, ep, in.Revision, in.Voice, item, audio.data)
+		// 合成中に最初の委任が失効し得るため、計画時の認証情報を持ち越さない。
+		err = p.store.upload(ctx, p.flightAuth(work), ep, in.Revision, in.Voice, item, audio.data)
 	}
 	work.err = err
 	work.result = preparedAudio{disposition: "generated", fresh: audio.fresh && err == nil}
