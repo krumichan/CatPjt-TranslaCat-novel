@@ -25,8 +25,9 @@ const (
 	preparationTimeout = 90 * time.Second
 
 	// Core の 40 秒制限に達する前に待機だけを区切る。再接続しても作業の期限は更新しない。
-	playbackWait      = 18 * time.Second
-	playbackReconnect = 4 * time.Second
+	playbackWait = 18 * time.Second
+	// 待機応答から次の認証・原文照合までの往復を許す。明示的な切断の猶予は 300 ms のまま。
+	playbackReconnect = 12 * time.Second
 )
 
 var (
