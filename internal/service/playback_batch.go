@@ -15,9 +15,10 @@ import (
 )
 
 const (
-	maxPlaybackBatch = 8
-	targetBatchRunes = 90
-	maxBatchRunes    = 125
+	maxPlaybackBatch    = 8
+	targetBatchRunes    = 90
+	readAheadBatchRunes = 100
+	maxBatchRunes       = 125
 )
 
 // joinedKey は文脈を伴う音声を、旧単独音声や同じ本文の別の出現位置と分離する。
@@ -65,6 +66,12 @@ func playbackCandidates(ep episode, in preparationRequest, parts []part) []part 
 		return nil
 	}
 
+	// 直前の音声を確認した先行準備では、短い区間が連続しないように目標だけを伸ばす。
+	target := targetBatchRunes
+	if in.previous != "" {
+		target = readAheadBatchRunes
+	}
+
 	seen := make(map[string]bool, maxPlaybackBatch)
 	length := 0
 	for i, item := range parts {
@@ -82,8 +89,8 @@ func playbackCandidates(ep episode, in preparationRequest, parts []part) []part 
 		seen[item.Identity] = true
 
 		// 上限には改行も含める。目標との距離は追加する改行を除き、原文だけで比較する。
-		if length >= targetBatchRunes {
-			if i > 0 && targetBatchRunes-before <= length-targetBatchRunes {
+		if length >= target {
+			if i > 0 && target-before <= length-target {
 				return parts[:i]
 			}
 			return parts[:i+1]
@@ -187,7 +194,12 @@ func (p *preparation) synthesizeBatch(
 	}
 
 	// 一括受付の件数と各キーの対応が確定するまでキーを解放しない。
-	receivers, err := engine.submitBatch(ctx, inputs)
+	ctx, stop, err := p.submissionContext(ctx, in, parts, inputs)
+	var receivers []awaitAudio
+	if err == nil {
+		defer stop()
+		receivers, err = engine.submitBatch(ctx, inputs)
+	}
 	if err != nil || len(receivers) != len(members) {
 		if err == nil {
 			err = &failure{http.StatusBadGateway, "NOVEL_SHARED_TTS_RESPONSE_INVALID", false}

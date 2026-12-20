@@ -56,7 +56,10 @@ func (t *ttsClient) submitBatch(ctx context.Context, parts []synthesisRequest) (
 	if err != nil {
 		return nil, err
 	}
-	res, err := t.request(ctx, http.MethodPost, ttsJobsPath+"/batch", "", body)
+	// 全員のキー、送信順と期限を直前の JSON に固定し、途中の保存状況から組み直さない。
+	res, err := recoverAudioHTTP(ctx, true, func() (*http.Response, error) {
+		return t.request(ctx, http.MethodPost, ttsJobsPath+"/batch", "", body)
+	})
 	if err != nil {
 		return nil, err
 	}

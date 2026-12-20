@@ -167,6 +167,7 @@ type preparation struct {
 	speech     synthesizer
 	mu         sync.Mutex
 	pending    map[string]*flight
+	recent     map[string]submissionBinding
 	finished   uint64 // 計画取得中に別の作業が完了したかを確認する。
 	registered chan struct{}
 	slots      chan struct{}
@@ -177,6 +178,7 @@ func newPreparation(ctx context.Context, store audioStore, speech synthesizer) *
 	return &preparation{
 		ctx: ctx, store: store, speech: speech, pending: map[string]*flight{},
 		registered: make(chan struct{}), slots: make(chan struct{}, 2),
+		recent: make(map[string]submissionBinding),
 	}
 }
 
@@ -528,6 +530,12 @@ func (p *preparation) generate(ctx context.Context, work *flight, ep episode, in
 
 	// 対象外の音声と単独の区間は従来どおり一件だけを処理する。
 	input := speechInput(work, item, in)
+	ctx, stop, err := p.submissionContext(ctx, in, []part{item}, []synthesisRequest{input})
+	if err != nil {
+		work.err = err
+		return
+	}
+	defer stop()
 	audio, err := p.speech.opus(ctx, input)
 	p.storeSynthesis(ctx, work, ep, in, item, audio, err, input.providerReady)
 }
