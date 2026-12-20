@@ -187,7 +187,12 @@ func (p *preparation) synthesizeBatch(
 	}
 
 	// 一括受付の件数と各キーの対応が確定するまでキーを解放しない。
-	receivers, err := engine.submitBatch(ctx, inputs)
+	ctx, stop, err := p.submissionContext(ctx, in, parts, inputs)
+	var receivers []awaitAudio
+	if err == nil {
+		defer stop()
+		receivers, err = engine.submitBatch(ctx, inputs)
+	}
 	if err != nil || len(receivers) != len(members) {
 		if err == nil {
 			err = &failure{http.StatusBadGateway, "NOVEL_SHARED_TTS_RESPONSE_INVALID", false}

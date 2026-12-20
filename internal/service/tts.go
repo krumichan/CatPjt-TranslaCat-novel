@@ -246,7 +246,9 @@ func (t *ttsClient) submit(ctx context.Context, key string, input ttsJobRequest)
 	}
 
 	// JSON が生成できた場合にだけ、同じキーで共有 TTS へ受け付けを要求する。
-	res, err := t.request(ctx, http.MethodPost, ttsJobsPath, key, body)
+	res, err := recoverAudioHTTP(ctx, true, func() (*http.Response, error) {
+		return t.request(ctx, http.MethodPost, ttsJobsPath, key, body)
+	})
 	if err != nil {
 		return ttsJob{}, err
 	}
@@ -311,7 +313,9 @@ func ttsFailure(status int) error {
 
 // download は共有 TTS の有限サイズの Opus を返す。保存側は使用するストレージの契約に従って再検証する。
 func (t *ttsClient) download(ctx context.Context, path string) ([]byte, error) {
-	res, err := t.request(ctx, http.MethodGet, path, "", nil)
+	res, err := recoverAudioHTTP(ctx, false, func() (*http.Response, error) {
+		return t.request(ctx, http.MethodGet, path, "", nil)
+	})
 	if err != nil {
 		return nil, err
 	}

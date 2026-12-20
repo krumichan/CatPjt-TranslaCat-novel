@@ -80,7 +80,17 @@ func (s *nativeS3) object(ctx context.Context, method, key string, body []byte) 
 	}
 
 	// キーを検証してから固定バケットへのパスに組み込む。応答本文の所有権はここで回収する。
-	res, err := s.request(ctx, method, "/"+s.config.Bucket+"/"+key, body)
+	send := func() (*http.Response, error) {
+		return s.request(ctx, method, "/"+s.config.Bucket+"/"+key, body)
+	}
+	var res *http.Response
+	var err error
+	// 共有 Opus は同じ保存試行のキーとバイト列のまま回復する。再予約、再合成や削除は行わない。
+	if (method == http.MethodGet || method == http.MethodPut) && strings.HasSuffix(key, ".ogg") {
+		res, err = recoverAudioHTTP(ctx, false, send)
+	} else {
+		res, err = send()
+	}
 	if err != nil {
 		return nil, err
 	}

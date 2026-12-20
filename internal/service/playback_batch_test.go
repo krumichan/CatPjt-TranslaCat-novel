@@ -500,10 +500,15 @@ func TestBatchReceiptValidation(t *testing.T) {
 
 			origin, _ := url.Parse(server.URL)
 			client := &ttsClient{origin: origin, client: server.Client(), token: fixtureTTSToken}
-			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			_, err := client.submitBatch(ctx, []synthesisRequest{{identity: hash("a")}, {identity: hash("b")}})
-			if err == nil || calls.Load() != 1 {
+			// 明示された 503 だけは同じ一括受付を二度まで再送し、他の不正応答は再送しない。
+			want := int32(1)
+			if tc == "unavailable" {
+				want = 3
+			}
+			if err == nil || calls.Load() != want {
 				t.Fatalf("unsafe replay err=%v count=%d", err, calls.Load())
 			}
 		})
