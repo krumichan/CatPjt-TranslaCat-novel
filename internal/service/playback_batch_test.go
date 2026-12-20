@@ -103,6 +103,38 @@ func TestBatchSpeechLimits(t *testing.T) {
 	}
 }
 
+// TestBatchReadAheadTarget は先行準備時だけ短いまとまりを避け、改行込みの上限を保持する。
+func TestBatchReadAheadTarget(t *testing.T) {
+	for _, tc := range []struct {
+		lengths       []int
+		normal, ahead int
+	}{
+		{[]int{22, 64, 14, 29}, 2, 3},
+		{[]int{29, 11, 70, 16}, 3, 3},
+		{[]int{22, 64, 13, 27}, 2, 3},
+		{[]int{50, 75}, 1, 1},
+	} {
+		// 本文と ID を一緒に更新し、実測した文字数順に候補を作る。
+		in, store := batchFixture()
+		parts := store.current.Parts[:len(tc.lengths)]
+		for i, count := range tc.lengths {
+			p := &parts[i]
+			p.Text = strings.Repeat("あ", count)
+			p.TextHash = hash(p.Text)
+			p.Identity = hash(fixtureEpisode.sourceKey() + "|shared-audio|ja|0|" + p.TextHash +
+				"|" + fixtureVoice + "-v1|" + preparedModel + "|opus-24k-v1")
+		}
+
+		// 直前の文を確認していない通常の要求では従来通り 90 文字を目標にする。
+		normal := playbackCandidates(fixtureEpisode, in, parts)
+		in.previous = "verified"
+		ahead := playbackCandidates(fixtureEpisode, in, parts)
+		if len(normal) != tc.normal || len(ahead) != tc.ahead {
+			t.Fatalf("%v normal=%d ahead=%d, want %d and %d", tc.lengths, len(normal), len(ahead), tc.normal, tc.ahead)
+		}
+	}
+}
+
 type batchSpeech struct {
 	fixtureSpeech
 	sent       [][]synthesisRequest
