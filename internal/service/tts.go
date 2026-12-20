@@ -27,12 +27,13 @@ const (
 var ttsJobID = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
 type synthesisRequest struct {
-	identity string
-	text     string
-	voice    string
-	bufferMs int
-	attempt  int
-	promote  <-chan int
+	identity      string
+	text          string
+	voice         string
+	bufferMs      int
+	attempt       int
+	promote       <-chan int
+	providerReady func()
 }
 
 type ttsClient struct {
@@ -53,10 +54,11 @@ type ttsJobRequest struct {
 }
 
 type ttsJob struct {
-	ID       string `json:"job_id"`
-	State    string `json:"state"`
-	Format   string `json:"format"`
-	CacheHit *bool  `json:"cache_hit"`
+	ID            string `json:"job_id"`
+	State         string `json:"state"`
+	Format        string `json:"format"`
+	CacheHit      *bool  `json:"cache_hit"`
+	ProviderReady bool   `json:"provider_ready,omitempty"`
 }
 
 // opusSynthesis はオーディオと、現在の要求中に新規合成が終わったかどうかを保持する。
@@ -88,7 +90,12 @@ func (t *ttsClient) opus(ctx context.Context, input synthesisRequest) (opusSynth
 			req.BufferMs = input.bufferMs
 		default:
 		}
-		result, bufferMs, err := t.chunk(ctx, key, req, input.promote)
+		// 分割音声では最後の合成が終わるまで次の文の実行を許可しない。
+		var release func()
+		if i == len(texts)-1 {
+			release = input.providerReady
+		}
+		result, bufferMs, err := t.chunk(ctx, key, req, input.promote, release)
 		if err != nil {
 			return opusSynthesis{}, err
 		}
@@ -133,7 +140,9 @@ func ttsTexts(text string) []string {
 }
 
 // chunk は TTS へ一度接収し、同じジョブ ID の状態を追って完成したオーディオだけを取得する。
-func (t *ttsClient) chunk(ctx context.Context, key string, input ttsJobRequest, promote <-chan int) (opusSynthesis, int, error) {
+func (t *ttsClient) chunk(
+	ctx context.Context, key string, input ttsJobRequest, promote <-chan int, release func(),
+) (opusSynthesis, int, error) {
 	job, err := t.submit(ctx, key, input)
 	if err != nil {
 		return opusSynthesis{}, input.BufferMs, err
@@ -202,6 +211,12 @@ func (t *ttsClient) chunk(ctx context.Context, key string, input ttsJobRequest, 
 					return opusSynthesis{}, input.BufferMs, ctx.Err()
 				}
 				return opusSynthesis{}, input.BufferMs, err
+			}
+
+			// 同じ ID の照会で供給元の完了が明示されたときだけ、エンコードと後続の合成を重ねる。
+			if release != nil && job.State == "running" && job.ProviderReady && ctx.Err() == nil {
+				release()
+				release = nil
 			}
 		}
 	}

@@ -362,10 +362,12 @@ func (n *nativeNovel) playback(ctx context.Context, auth http.Header, ep episode
 	timings := map[string]any{}
 	var missing *failure
 	if n.preparer != nil && errors.As(err, &missing) && missing.code == "NOVEL_QWEN_AUDIO_NOT_PREPARED" {
+		request := in.playbackRequest()
+		request.actor = actor
 		if predecessor != nil {
-			// 直前の保存を待つ時間は、この片そのものの取得時間と区別する。
+			// 先行要求の待ち時間と今回の合成時間を分けて計測する。
 			start := time.Now()
-			if err := n.waitForReadAheadPredecessor(ctx, predecessor.Identity); err != nil {
+			if err := n.awaitPlayback(ctx, &request, *predecessor, item); err != nil {
 				return nil, err
 			}
 			if err := ctx.Err(); err != nil {
@@ -376,8 +378,6 @@ func (n *nativeNovel) playback(ctx context.Context, auth http.Header, ep episode
 
 		// 先行準備と同じ冪等キー・合成枠を共有し、保存後に通常のチェックサム検証を通す。
 		var prepared preparedAudio
-		request := in.playbackRequest()
-		request.actor = actor
 		prepared, err = n.preparer.obtain(ctx, auth, ep, request, item)
 		if err == nil {
 			row, data, err = n.playbackAfterUpload(ctx, ep, actor, in.Revision, item, prepared.verified)
@@ -401,7 +401,7 @@ func (n *nativeNovel) playback(ctx context.Context, auth http.Header, ep episode
 	return reply, nil
 }
 
-// waitForReadAheadPredecessor は先の要求が保存した資産だけを待ち、この要求から先の合成を作らない。
+// waitForReadAheadPredecessor は再照会に未対応の要求だけに従来の保存待ちと制限時間を適用する。
 func (n *nativeNovel) waitForReadAheadPredecessor(ctx context.Context, identity string) error {
 	// 遅い最初の合成を次の音声要求の通信期限に重ね続けない。期限内に準備できなければ通常取得へ戻す。
 	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
