@@ -167,6 +167,7 @@ type preparation struct {
 	speech     synthesizer
 	mu         sync.Mutex
 	pending    map[string]*flight
+	delivery   map[string]*deliverySlot
 	recent     map[string]submissionBinding
 	finished   uint64 // 計画取得中に別の作業が完了したかを確認する。
 	registered chan struct{}
