@@ -106,6 +106,21 @@ func (n *nativeNovel) awaitPlayback(
 	in.previous = previous.Identity
 	in.previousJoined = previous.joinedKey(in.Revision)
 	in.waitUntil = time.Now().Add(playbackWait)
+
+	// すでに受付済みの後続は、先行の再接続中にもその作業だけに戻す。新規受付の条件は迂回しない。
+	p := n.preparer
+	p.mu.Lock()
+	active := p.pending[item.Identity]
+	if active != nil && active.owner == in.actor && active.playback != nil &&
+		active.playback.segment == item.Segment && active.playback.revision == in.Revision &&
+		active.playback.previous == in.previous && active.playback.previousJoined == in.previousJoined {
+		in.resume = active
+	}
+	p.mu.Unlock()
+	if in.resume != nil {
+		return nil
+	}
+
 	wait, cancel := context.WithDeadline(ctx, in.waitUntil)
 	defer cancel()
 	work, err := n.playbackPredecessor(wait, previous.Identity, in.previousJoined)

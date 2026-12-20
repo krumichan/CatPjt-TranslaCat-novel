@@ -321,6 +321,80 @@ func TestBatchPollAndCancel(t *testing.T) {
 	})
 }
 
+// TestBatchContinuation は先行音声の持ち主が再接続中でも、受付済みの後続作業に再合流する。
+func TestBatchContinuation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		in, store := batchFixture()
+		in.batchNext = []string{"c", "d"}
+		a, b := store.current.Parts[0], store.current.Parts[1]
+		speech := &batchSpeech{firstDelay: 20 * time.Second}
+		p := newPreparation(t.Context(), store, speech)
+		n := &nativeNovel{preparer: p, audioStore: &verifiedRows{}}
+		lead := &flight{owner: in.actor, done: make(chan struct{}), playback: &playbackFlight{
+			segment: a.Segment, revision: in.Revision, ready: make(chan struct{}), listeners: 1,
+		}}
+		p.pending[a.Identity] = lead
+		first := in
+		go func() {
+			time.Sleep(13 * time.Second)
+			close(lead.playback.ready)
+		}()
+		if err := n.awaitPlayback(t.Context(), &first, a, b); err != nil {
+			t.Fatal(err)
+		}
+		_, err := p.obtain(t.Context(), fixtureAuth(), fixtureEpisode, first, b)
+		var pending *failure
+		if !errors.As(err, &pending) || pending.code != "NOVEL_SHARED_TTS_PENDING" {
+			t.Fatalf("poll = %v", err)
+		}
+
+		// 先行の再接続が遅れ、保存完了も後続の再接続期限を超える状況を再現する。
+		lead.playback.listeners = 0
+		time.Sleep(2 * time.Second)
+		go func() {
+			time.Sleep(12 * time.Second)
+			p.completeFlight(a.Identity, lead)
+		}()
+		start := time.Now()
+		if err := n.awaitPlayback(t.Context(), &in, a, b); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if time.Since(start) != 0 || speech.cancelled != 0 {
+			t.Fatalf("rejoin delayed=%v cancelled=%d", time.Since(start), speech.cancelled)
+		}
+		audio, err := p.obtain(t.Context(), fixtureAuth(), fixtureEpisode, in, b)
+		if err != nil || audio.batchSize != 3 || len(speech.sent) != 1 || len(speech.called) != 0 {
+			t.Fatalf("unexpected second synthesis: %v", err)
+		}
+		time.Sleep(3 * time.Second)
+		synctest.Wait()
+		if len(store.uploads) != 3 || len(p.pending) != 0 {
+			t.Fatal("reserved clips not stored")
+		}
+	})
+}
+
+// TestBatchCollision は先行グループの後片付け中に、同じ先頭だけを別キーで単独合成しない。
+func TestBatchCollision(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		in, store := batchFixture()
+		speech := &batchSpeech{}
+		p := newPreparation(t.Context(), store, speech)
+		a, b := store.current.Parts[0], store.current.Parts[1]
+		other := &flight{done: make(chan struct{}), playback: &playbackFlight{
+			segment: b.Segment, revision: in.Revision, previous: a.Identity,
+		}}
+		p.pending[b.Identity] = other
+		_, err := p.obtain(t.Context(), fixtureAuth(), fixtureEpisode, in, a)
+		var pending *failure
+		if !errors.As(err, &pending) || pending.code != "NOVEL_SHARED_TTS_PENDING" ||
+			len(speech.sent) != 0 || len(speech.called) != 0 {
+			t.Fatalf("conflict err=%v batches=%d singles=%d", err, len(speech.sent), len(speech.called))
+		}
+	})
+}
+
 // TestBatchPartialFailure は他の確定分を保存しても失敗した区間を READY にしない。
 func TestBatchPartialFailure(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -433,6 +507,88 @@ func TestBatchReceiptValidation(t *testing.T) {
 				t.Fatalf("unsafe replay err=%v count=%d", err, calls.Load())
 			}
 		})
+	}
+}
+
+// TestBatchStatusGate は選択中の先頭だけを照会し、一時障害を同じ ID の GET で回復する。
+func TestBatchStatusGate(t *testing.T) {
+	var posts, checks, followers, reading, peak, stops atomic.Int32
+	leader := strings.Repeat("a", 32)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPost:
+			posts.Add(1)
+			var request ttsBatchRequest
+			if r.URL.Path != ttsJobsPath+"/batch" || json.NewDecoder(r.Body).Decode(&request) != nil {
+				t.Error("unexpected submission")
+				return
+			}
+			reply := make([]map[string]any, len(request.Items))
+			for i, item := range request.Items {
+				id := strings.Repeat(string(rune('a'+i)), 32)
+				reply[i] = map[string]any{"key": item.Key, "job_id": id, "format": "opus", "state": "queued"}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": reply})
+		case http.MethodGet:
+			inFlight := reading.Add(1)
+			defer reading.Add(-1)
+			if old := peak.Load(); inFlight > old {
+				peak.CompareAndSwap(old, inFlight)
+			}
+			id := strings.TrimPrefix(r.URL.Path, ttsJobsPath+"/")
+			if id == leader {
+				switch checks.Add(1) {
+				case 1:
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				case 2:
+					_ = json.NewEncoder(w).Encode(ttsJob{ID: leader, Format: "opus", State: "running", ProviderReady: true})
+					return
+				}
+			} else {
+				if checks.Load() < 2 {
+					t.Error("follower polled before provider release")
+				}
+				followers.Add(1)
+			}
+			time.Sleep(25 * time.Millisecond)
+			_ = json.NewEncoder(w).Encode(ttsJob{ID: id, Format: "opus", State: "failed"})
+		case http.MethodDelete:
+			stops.Add(1)
+		}
+	}))
+	defer server.Close()
+	origin, _ := url.Parse(server.URL)
+	client := &ttsClient{origin: origin, client: server.Client(), token: fixtureTTSToken}
+	parts := []synthesisRequest{{identity: "aa"}, {identity: "bb"}, {identity: "cc"}, {identity: "dd"}}
+
+	// 受付直後の明示中止では、照会待ちの ID も既知のものだけを漏れなく停止する。
+	for _, stop := range []bool{false, true} {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		results, err := client.submitBatch(ctx, parts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stop {
+			cancel()
+		}
+		done := make(chan error, len(results))
+		for _, result := range results {
+			go func() { _, err := result(); done <- err }()
+		}
+		for range results {
+			var terminal *failure
+			err := <-done
+			if stop && !errors.Is(err, context.Canceled) ||
+				!stop && (!errors.As(err, &terminal) || terminal.code != "NOVEL_SHARED_TTS_JOB_TERMINAL") {
+				t.Fatalf("stop=%v err=%v", stop, err)
+			}
+		}
+	}
+	if posts.Load() != 2 || checks.Load() != 3 || followers.Load() != 3 || peak.Load() > 2 || stops.Load() != 4 {
+		t.Fatalf("posts=%d checks=%d followers=%d peak=%d stops=%d",
+			posts.Load(), checks.Load(), followers.Load(), peak.Load(), stops.Load())
 	}
 }
 

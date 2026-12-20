@@ -103,13 +103,20 @@ func (p *preparation) reserveBatch(
 		return nil
 	}
 
-	// 照会と同じ排他区間で各キーを確保する。同じ文の生成中や他の要求の枠は奪わない。
-	members := []*flight{head}
-	for i := 1; i < len(parts) && len(p.pending) < 16; i++ {
-		item := parts[i]
+	// 冪等キーが区間全体に依存するため、後続の競合時に一部だけを別グループで再送しない。
+	if len(p.pending)+len(parts)-1 > 16 {
+		return nil
+	}
+	for _, item := range parts[1:] {
 		if p.pending[item.Identity] != nil {
-			break
+			return nil
 		}
+	}
+
+	// 照会と同じ排他区間で確保する。
+	members := []*flight{head}
+	for i := 1; i < len(parts); i++ {
+		item := parts[i]
 		child := &flight{
 			scoped: true, owner: head.owner, auth: head.auth.Clone(), done: make(chan struct{}), cancel: head.cancel,
 			bufferMs: in.BufferMs, promotion: make(chan int, 1),
@@ -120,9 +127,6 @@ func (p *preparation) reserveBatch(
 		}
 		p.pending[item.Identity] = child
 		members = append(members, child)
-	}
-	if len(members) == 1 {
-		return nil
 	}
 	for _, member := range members {
 		member.batch = members

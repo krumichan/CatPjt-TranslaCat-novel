@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"sync"
 )
 
 // batchSynthesizer は一括受付後も各音声を独立して待機・保存できる合成元。
@@ -72,6 +73,9 @@ func (t *ttsClient) submitBatch(ctx context.Context, parts []synthesisRequest) (
 	}
 	seen := make(map[string]bool, len(parts))
 	receive := make([]awaitAudio, len(parts))
+	ready := make(chan struct{})
+	open := sync.OnceFunc(func() { close(ready) })
+	readers := make(chan struct{}, 2)
 	for i, job := range reply.Items {
 		sent := input.Items[i]
 		if sent.Key != job.Key || !ttsJobID.MatchString(job.ID) || job.Format != "opus" || seen[job.ID] {
@@ -82,6 +86,29 @@ func (t *ttsClient) submitBatch(ctx context.Context, parts []synthesisRequest) (
 		// 受付後の照会、ダウンロードと取消は単発時と同一の契約を使う。
 		receive[i] = func() (opusSynthesis, error) {
 			part := parts[i]
+			// GPU 完了までは先頭だけを照会する。失敗・旧形式・終了時も後続を待たせ続けない。
+			if i == 0 {
+				defer open()
+				notify := part.providerReady
+				part.providerReady = func() {
+					open()
+					if notify != nil {
+						notify()
+					}
+				}
+			} else if job.State == "running" || job.State == "queued" {
+				select {
+				case <-ready:
+				case <-ctx.Done():
+				}
+			}
+
+			// 受付済みの全 ID は取消時にも awaitChunk に渡す。通常の照会は二件までとする。
+			select {
+			case readers <- struct{}{}:
+				defer func() { <-readers }()
+			case <-ctx.Done():
+			}
 			result, _, err := t.awaitChunk(ctx, sent.Key, sent.ttsJobRequest, part.promote, part.providerReady, job.ttsJob)
 			return result, err
 		}
