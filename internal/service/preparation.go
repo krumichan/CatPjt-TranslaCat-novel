@@ -388,6 +388,7 @@ func (p *preparation) obtain(ctx context.Context, auth http.Header, ep episode, 
 	grace := 300 * time.Millisecond
 	defer func() { p.leave(item.Identity, in.actor, work, grace) }()
 	var wake <-chan time.Time
+	var commitUntil time.Time
 	if in.poll {
 		// 先行待ちと自分の待ちを一つの応答期限に収める。
 		duration := playbackWait
@@ -397,6 +398,10 @@ func (p *preparation) obtain(ctx context.Context, auth http.Header, ep episode, 
 		timer := time.NewTimer(duration)
 		defer timer.Stop()
 		wake = timer.C
+		// 先行待ち込みで最大 24 秒。再接続しても合成の絶対期限は変えない。
+		if duration > 0 && work.playback != nil && work.owner == in.actor && work.scoped {
+			commitUntil = time.Now().Add(duration + 6*time.Second)
+		}
 	}
 
 	select {
@@ -405,6 +410,19 @@ func (p *preparation) obtain(ctx context.Context, auth http.Header, ep episode, 
 	case <-work.done:
 		return work.result, work.err
 	case <-wake:
+		// 先頭の GPU 完了後に限り、保存中の再接続を一度だけ省く。
+		if remaining := time.Until(commitUntil); remaining > 0 && p.committingHead(work) {
+			timer := time.NewTimer(remaining)
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+				return preparedAudio{}, ctx.Err()
+			case <-work.done:
+				return work.result, work.err
+			case <-timer.C:
+			}
+		}
+
 		// 同時に完了・切断した場合は再接続を要求しない。
 		select {
 		case <-ctx.Done():
@@ -415,6 +433,21 @@ func (p *preparation) obtain(ctx context.Context, auth http.Header, ep episode, 
 			grace = playbackReconnect
 			return preparedAudio{}, &failure{http.StatusConflict, "NOVEL_SHARED_TTS_PENDING", true}
 		}
+	}
+}
+
+// committingHead は予約が確定した先頭だけを対象にし、後続の完了を待たない。
+func (p *preparation) committingHead(work *flight) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(work.batch) < 2 || work.batch[0] != work {
+		return false
+	}
+	select {
+	case <-work.playback.ready:
+		return true
+	default:
+		return false
 	}
 }
 

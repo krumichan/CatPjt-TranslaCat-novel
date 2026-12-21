@@ -126,6 +126,8 @@ func (t *ttsClient) submitBatch(ctx context.Context, parts []synthesisRequest) (
 			if admitted != nil {
 				close(admitted)
 			}
+			// 先頭だけが保存通知と同じ応答で音声を要求する。
+			job.head = i == 0
 			result, _, err := t.awaitChunk(
 				ctx, sent.Key, sent.ttsJobRequest, part.promote, part.providerReady, job.ttsJob, firstCheck,
 			)
