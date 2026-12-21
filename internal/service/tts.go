@@ -55,6 +55,8 @@ type ttsJobRequest struct {
 }
 
 type ttsJob struct {
+	head          bool
+	inline        []byte
 	ID            string `json:"job_id"`
 	State         string `json:"state"`
 	Format        string `json:"format"`
@@ -177,7 +179,10 @@ func (t *ttsClient) awaitChunk(
 		switch job.State {
 		case "succeeded":
 			terminal = true
-			data, err := t.download(ctx, path+"/audio")
+			data := job.inline
+			if data == nil {
+				data, err = t.download(ctx, path+"/audio")
+			}
 			fresh := wasPending && job.CacheHit != nil && !*job.CacheHit && err == nil
 			return opusSynthesis{data: data, fresh: fresh}, input.BufferMs, err
 		case "expired":
@@ -221,7 +226,16 @@ func (t *ttsClient) awaitChunk(
 			}
 			job = updated
 		case <-timer.C:
-			job, err = t.status(ctx, path, job.ID)
+			// GPU 完了の通知後は確定を待つ。古いサーバーの JSON も受け付ける。
+			phase := ""
+			if job.head {
+				phase = "head"
+				if release == nil {
+					phase = "commit"
+				}
+			}
+			job, err = t.status(ctx, path, job.ID, phase)
+			job.head = phase != ""
 			if err != nil {
 				if ctx.Err() != nil {
 					return opusSynthesis{}, input.BufferMs, ctx.Err()
@@ -233,6 +247,10 @@ func (t *ttsClient) awaitChunk(
 			if release != nil && job.State == "running" && job.ProviderReady && ctx.Err() == nil {
 				release()
 				release = nil
+				if job.head {
+					// 確定通知待ちへの移行時だけ通常の照会間隔を挟まない。
+					delay = 0
+				}
 			}
 		}
 	}
@@ -256,9 +274,9 @@ func (t *ttsClient) submit(ctx context.Context, key string, input ttsJobRequest)
 }
 
 // status は一時的な照会障害だけを同じ受付 ID で再確認する。再送や締切の更新はしない。
-func (t *ttsClient) status(ctx context.Context, path, id string) (ttsJob, error) {
+func (t *ttsClient) status(ctx context.Context, path, id, phase string) (ttsJob, error) {
 	for attempt := 0; ; attempt++ {
-		job, err := t.statusOnce(ctx, path, id)
+		job, err := t.statusOnce(ctx, path, id, phase)
 		var problem *failure
 		if attempt == 2 || !errors.As(err, &problem) || problem.code != "NOVEL_SHARED_TTS_UNAVAILABLE" {
 			return job, err
@@ -272,13 +290,30 @@ func (t *ttsClient) status(ctx context.Context, path, id string) (ttsJob, error)
 }
 
 // statusOnce は GET の 200 応答で照会 ID と Opus 形式を確認できる場合だけ状態を返す。
-func (t *ttsClient) statusOnce(ctx context.Context, path, id string) (ttsJob, error) {
-	res, err := t.request(ctx, http.MethodGet, path, "", nil)
+func (t *ttsClient) statusOnce(ctx context.Context, path, id, phase string) (ttsJob, error) {
+	res, err := t.send(ctx, http.MethodGet, path, "", nil, phase)
 	if err != nil {
 		return ttsJob{}, err
 	}
 
 	// 応答を取得した後で ID を照合し、別ジョブの状態を受け入れない。
+	if phase != "" && res.StatusCode == http.StatusOK && res.Header.Get("X-Novel-Job") != "" {
+		defer res.Body.Close()
+		hit := res.Header.Get("X-Novel-Cache")
+		if res.Header.Get("X-Novel-Job") != id || !ttsJobID.MatchString(id) ||
+			len(res.Header.Values("X-Novel-Job")) != 1 || len(res.Header.Values("X-Novel-Cache")) != 1 ||
+			(hit != "hit" && hit != "miss") {
+			return ttsJob{}, &failure{502, "NOVEL_SHARED_TTS_RESPONSE_INVALID", false}
+		}
+
+		// 通常のダウンロードと同じサイズ・形式検証を通してから保存に進む。
+		data, err := opusResponse(res)
+		if err != nil {
+			return ttsJob{}, err
+		}
+		cached := hit == "hit"
+		return ttsJob{ID: id, Format: "opus", State: "succeeded", CacheHit: &cached, inline: data}, nil
+	}
 	return ttsJobResponse(res, id, http.StatusOK)
 }
 
@@ -323,6 +358,11 @@ func (t *ttsClient) download(ctx context.Context, path string) ([]byte, error) {
 	if res.StatusCode != http.StatusOK {
 		return nil, ttsFailure(res.StatusCode)
 	}
+	return opusResponse(res)
+}
+
+// opusResponse は受領経路を問わず同じ上限で Opus を検証する。本文は呼び出し元が閉じる。
+func opusResponse(res *http.Response) ([]byte, error) {
 	media, params, headerErr := mime.ParseMediaType(res.Header.Get("Content-Type"))
 	data, err := readBounded(res.Body, ttsOpusLimit)
 	if headerErr != nil || media != "audio/ogg" || params["codecs"] != "opus" ||
@@ -344,6 +384,11 @@ func (t *ttsClient) stop(parent context.Context, path string) {
 
 // request は固定の共有 TTS 接続先にサービス用資格情報を送る。POST に JSON と冪等キーを付け、接続エラーと呼び出し側の取消を区別する。
 func (t *ttsClient) request(ctx context.Context, method, path, key string, body []byte) (*http.Response, error) {
+	return t.send(ctx, method, path, key, body, "")
+}
+
+// send は小説先頭の照会に限り応答形式を指定し、旧サーバーでも同じ URL に送る。
+func (t *ttsClient) send(ctx context.Context, method, path, key string, body []byte, phase string) (*http.Response, error) {
 	u := *t.origin
 	u.Path = path
 	r, err := http.NewRequestWithContext(ctx, method, u.String(), bytes.NewReader(body))
@@ -353,6 +398,9 @@ func (t *ttsClient) request(ctx context.Context, method, path, key string, body 
 
 	// リクエストの接続先を決めた後、サービス資格情報と操作に必要なヘッダーだけを設定する。
 	r.Header.Set("Authorization", "Bearer "+t.token)
+	if phase != "" {
+		r.Header.Set("X-Novel-Delivery", phase)
+	}
 	if method == http.MethodPost {
 		r.Header.Set("Content-Type", "application/json")
 		if key != "" {
