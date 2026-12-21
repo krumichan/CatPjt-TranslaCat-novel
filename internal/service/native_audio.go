@@ -382,8 +382,8 @@ func (n *nativeNovel) playback(ctx context.Context, auth http.Header, ep episode
 	item := items[pos]
 	var predecessor *part
 	if in.AfterSegment != "" {
-		// 先の合成は、同じ原文・音声で直前の単一 part を指定した場合だけ許可する。
-		if n.preparer == nil || pos == 0 || in.Index != 0 || items[pos-1].Index != 0 || items[pos-1].Segment != in.AfterSegment {
+		// 隣接は原文で判定する。先頭 ID で待つ場合も直前の一文を必ず照合する。
+		if n.preparer == nil || pos == 0 || in.Index != 0 || items[pos-1].Index != 0 {
 			return nil, &failure{409, "NOVEL_AUDIO_READ_AHEAD_UNAVAILABLE", false}
 		}
 		predecessor = &items[pos-1]
@@ -391,14 +391,22 @@ func (n *nativeNovel) playback(ctx context.Context, auth http.Header, ep episode
 
 	// 単発の保存済み音声を優先し、未配信の後続は現在行を再検証してから渡す。
 	timings := map[string]any{}
+	request := in.playbackRequest()
+	request.actor = actor
+	if predecessor != nil && predecessor.Segment != in.AfterSegment {
+		// 非隣接の ID は進行中の一括合成の先頭に限る。単なる既存音声を許可根拠としない。
+		request.batchHead = in.AfterSegment
+		if err := n.awaitBatchBoundary(ctx, &request, *predecessor, item); err != nil {
+			return nil, err
+		}
+		timings["predecessorWaitMs"] = time.Since(started).Milliseconds()
+	}
 	row, data, err := n.listenerAsset(ctx, ep, actor, item, in, timings)
 	disposition := "shared-hit"
 	fresh := false
 	var missing *failure
 	if n.preparer != nil && errors.As(err, &missing) && missing.code == "NOVEL_QWEN_AUDIO_NOT_PREPARED" {
-		request := in.playbackRequest()
-		request.actor = actor
-		if predecessor != nil {
+		if predecessor != nil && request.batchHead == "" {
 			// 先行要求の待ち時間と今回の合成時間を分けて計測する。
 			start := time.Now()
 			if err := n.awaitPlayback(ctx, &request, *predecessor, item); err != nil {

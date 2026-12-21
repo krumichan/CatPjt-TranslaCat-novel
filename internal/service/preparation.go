@@ -94,6 +94,7 @@ type preparationRequest struct {
 	Attempt        int    `json:"retryAttempt"`
 	poll           bool
 	batchNext      []string
+	batchHead      string
 	waitUntil      time.Time
 	previous       string
 	previousJoined string
@@ -352,7 +353,7 @@ func (p *preparation) obtain(ctx context.Context, auth http.Header, ep episode, 
 		if in.actor > 0 && in.poll && item.Index == 0 {
 			work.scoped = len(in.batchNext) > 0 && in.Attempt == 0
 			work.playback = &playbackFlight{
-				segment: item.Segment, revision: in.Revision, previous: in.previous, previousJoined: in.previousJoined,
+				segment: item.Segment, revision: in.Revision, batchHead: in.batchHead, previous: in.previous, previousJoined: in.previousJoined,
 				ready: make(chan struct{}), stopped: workCtx.Done(),
 			}
 			close(p.registered)

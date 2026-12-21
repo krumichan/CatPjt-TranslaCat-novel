@@ -13,6 +13,7 @@ import (
 // ready は GPU 処理の完了のみを表す。保存完了は従来の flight.done と DB で確認する。
 type playbackFlight struct {
 	segment        string
+	batchHead      string
 	revision       string
 	previous       string
 	previousJoined string
