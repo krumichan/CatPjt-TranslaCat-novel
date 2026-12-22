@@ -52,30 +52,32 @@ func (t *ttsClient) submitBatch(ctx context.Context, parts []synthesisRequest) (
 		}
 	}
 
-	body, err := json.Marshal(input)
-	if err != nil {
-		return nil, err
+	// 全件の受付を検証してから古い終端だけを進める。成功・実行中の文は同じ ID を再取得する。
+	var reply *ttsBatchReply
+	attempts := make([]int, len(parts))
+	for i, part := range parts {
+		attempts[i] = part.attempt
 	}
-	// 全員のキー、送信順と期限を直前の JSON に固定し、途中の保存状況から組み直さない。
-	res, err := recoverAudioHTTP(ctx, true, func() (*http.Response, error) {
-		return t.request(ctx, http.MethodPost, ttsJobsPath+"/batch", "", body)
-	})
-	if err != nil {
-		return nil, err
-	}
-	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusAccepted {
-		return nil, ttsFailure(res.StatusCode)
+	for {
+		var err error
+		reply, err = t.offerBatch(ctx, input)
+		if err != nil {
+			return nil, err
+		}
+
+		changed := false
+		for i, job := range reply.Items {
+			if parts[i].playback && attempts[i] < maxPlaybackAttempt && job.staleTerminal(input.Items[i].DeadlineMs) {
+				attempts[i]++
+				input.Items[i].Key = fmt.Sprintf("%s:%d:0", parts[i].identity, attempts[i])
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
 	}
 
-	// 全件の対応関係が確定するまで一件も取り込まない。応答順の入れ替えと ID の重複を拒否する。
-	invalid := &failure{502, "NOVEL_SHARED_TTS_RESPONSE_INVALID", false}
-	var reply ttsBatchReply
-	data, err := readBounded(res.Body, 64<<10)
-	if err != nil || json.Unmarshal(data, &reply) != nil || len(reply.Items) != len(parts) {
-		return nil, invalid
-	}
-	seen := make(map[string]bool, len(parts))
 	receive := make([]awaitAudio, len(parts))
 	ready := make(chan struct{})
 	open := sync.OnceFunc(func() { close(ready) })
@@ -84,11 +86,6 @@ func (t *ttsClient) submitBatch(ctx context.Context, parts []synthesisRequest) (
 	var turn <-chan struct{} = ready
 	for i, job := range reply.Items {
 		sent := input.Items[i]
-		if sent.Key != job.Key || !ttsJobID.MatchString(job.ID) || job.Format != "opus" || seen[job.ID] {
-			return nil, invalid
-		}
-		seen[job.ID] = true
-
 		// 先頭の解放後は未完了の近い文から二枠に入れる。完了済みの受付には待機を追加しない。
 		var gate <-chan struct{}
 		var admitted chan struct{}
@@ -135,4 +132,40 @@ func (t *ttsClient) submitBatch(ctx context.Context, parts []synthesisRequest) (
 		}
 	}
 	return receive, nil
+}
+
+// offerBatch は一つのキー配列を送信する。重複 ID や並び違いを含む応答で次の試行に移らない。
+func (t *ttsClient) offerBatch(ctx context.Context, input ttsBatchRequest) (*ttsBatchReply, error) {
+	body, err := json.Marshal(input)
+	if err != nil {
+		return nil, err
+	}
+	// 全員のキー、送信順と期限を直前の JSON に固定し、途中の保存状況から組み直さない。
+	res, err := recoverAudioHTTP(ctx, true, func() (*http.Response, error) {
+		return t.request(ctx, http.MethodPost, ttsJobsPath+"/batch", "", body)
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusAccepted {
+		return nil, ttsFailure(res.StatusCode)
+	}
+
+	// 全件の対応関係が確定するまで一件も取り込まない。応答順の入れ替えと ID の重複を拒否する。
+	invalid := &failure{502, "NOVEL_SHARED_TTS_RESPONSE_INVALID", false}
+	var reply ttsBatchReply
+	data, err := readBounded(res.Body, 64<<10)
+	if err != nil || json.Unmarshal(data, &reply) != nil || len(reply.Items) != len(input.Items) {
+		return nil, invalid
+	}
+	seen := make(map[string]bool, len(input.Items))
+	for i, job := range reply.Items {
+		sent := input.Items[i]
+		if sent.Key != job.Key || !ttsJobID.MatchString(job.ID) || job.Format != "opus" || seen[job.ID] {
+			return nil, invalid
+		}
+		seen[job.ID] = true
+	}
+	return &reply, nil
 }

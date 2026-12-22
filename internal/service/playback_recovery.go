@@ -7,7 +7,7 @@ import (
 )
 
 const (
-	submissionRetention = 2 * time.Minute
+	submissionRetention = playbackTimeout + 30*time.Second
 	maxSubmissionKeys   = 1024
 )
 
