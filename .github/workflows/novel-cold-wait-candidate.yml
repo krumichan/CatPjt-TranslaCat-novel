@@ -1,0 +1,41 @@
+name: Novel cold wait candidate verification
+
+on:
+  push:
+    branches: [ci/novel-cold-wait-20261223]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CGO_ENABLED: '0'
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 87ac336d44010fd776e838eb47cc4e607554bad6
+          persist-credentials: false
+      - name: Confirm the exact product candidate
+        run: |
+          test "$(git rev-parse HEAD)" = 87ac336d44010fd776e838eb47cc4e607554bad6
+          test "$(git rev-parse HEAD^{tree})" = 6119862346b77b4bb7457286131fa2058c65b160
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - name: Test Go candidate and require recovery cases
+        run: |
+          set -euo pipefail
+          go test -mod=readonly -count=1 -json ./... | tee "$RUNNER_TEMP/novel-tests.jsonl"
+          for test in TestStaleTerminalGate TestPlaybackStaleGroup TestPlaybackStaleSingle TestBatchReconnectDeadline; do
+            jq -e -s --arg test "$test" 'any(.[]; .Action == "pass" and .Test == $test)' "$RUNNER_TEMP/novel-tests.jsonl"
+          done
+          jq -s 'map(select((.Action == "pass" or .Action == "skip") and .Test)) | group_by(.Action) | map({action: .[0].Action, count: length})' "$RUNNER_TEMP/novel-tests.jsonl"
+      - name: Vet and compile Linux candidate
+        run: |
+          go vet -mod=readonly ./...
+          GOOS=linux GOARCH=amd64 go build -mod=readonly -trimpath -o "$RUNNER_TEMP/novel" ./cmd/novel
