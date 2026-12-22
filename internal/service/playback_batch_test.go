@@ -262,17 +262,17 @@ func TestBatchDelayedRejoin(t *testing.T) {
 	})
 }
 
-// TestBatchReconnectDeadline は再照会時に 90 秒の絶対期限を延長しないことを確認する。
+// TestBatchReconnectDeadline は再照会時に 180 秒の絶対期限を延長しないことを確認する。
 func TestBatchReconnectDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		in, store := batchFixture()
-		speech := &batchSpeech{firstDelay: 95 * time.Second}
+		speech := &batchSpeech{firstDelay: playbackTimeout + 5*time.Second}
 		p := newPreparation(t.Context(), store, speech)
 		item := store.current.Parts[0]
 		start := time.Now()
 
 		// 各 18 秒の応答後に 11 秒を費やしても同じ受付に合流する。
-		for range 3 {
+		for range 6 {
 			_, err := p.obtain(t.Context(), fixtureAuth(), fixtureEpisode, in, item)
 			var pending *failure
 			if !errors.As(err, &pending) || pending.code != "NOVEL_SHARED_TTS_PENDING" {
@@ -283,7 +283,7 @@ func TestBatchReconnectDeadline(t *testing.T) {
 
 		_, err := p.obtain(t.Context(), fixtureAuth(), fixtureEpisode, in, item)
 		synctest.Wait()
-		if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != 90*time.Second ||
+		if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != playbackTimeout ||
 			len(speech.sent) != 1 || speech.cancelled != 4 || len(p.pending) != 0 || len(store.uploads) != 0 {
 			t.Fatalf("err=%v elapsed=%v attempts=%d cancelled=%d", err, time.Since(start), len(speech.sent), speech.cancelled)
 		}

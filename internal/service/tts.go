@@ -28,6 +28,7 @@ const (
 var ttsJobID = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
 type synthesisRequest struct {
+	playback      bool
 	identity      string
 	text          string
 	voice         string
@@ -55,6 +56,8 @@ type ttsJobRequest struct {
 }
 
 type ttsJob struct {
+	DeadlineMs    int64 `json:"deadline_ms"`
+	FinishedMs    int64 `json:"finished_ms"`
 	head          bool
 	inline        []byte
 	ID            string `json:"job_id"`
@@ -73,7 +76,11 @@ type opusSynthesis struct {
 // opus は Spring の保存単位を維持しながら、共有 TTS の文字数制限内で生成する。
 func (t *ttsClient) opus(ctx context.Context, input synthesisRequest) (opusSynthesis, error) {
 	// 分割・合成・再結合に同じ期限を使う。区間ごとに時限を作り直して全体の待機時間を伸ばさない。
-	ctx, cancel := context.WithTimeout(ctx, preparationTimeout)
+	limit := preparationTimeout
+	if input.playback {
+		limit = playbackTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	deadline, _ := ctx.Deadline()
 	texts := ttsTexts(input.text)
@@ -98,7 +105,7 @@ func (t *ttsClient) opus(ctx context.Context, input synthesisRequest) (opusSynth
 		if i == len(texts)-1 {
 			release = input.providerReady
 		}
-		result, bufferMs, err := t.chunk(ctx, key, req, input.promote, release)
+		result, bufferMs, err := t.chunk(ctx, key, req, input, i, release)
 		if err != nil {
 			return opusSynthesis{}, err
 		}
@@ -142,16 +149,34 @@ func ttsTexts(text string) []string {
 	return parts
 }
 
-// chunk は TTS へ一度接収し、同じジョブ ID の状態を追って完成したオーディオだけを取得する。
-func (t *ttsClient) chunk(
-	ctx context.Context, key string, input ttsJobRequest, promote <-chan int, release func(),
-) (opusSynthesis, int, error) {
-	job, err := t.submit(ctx, key, input)
-	if err != nil {
-		return opusSynthesis{}, input.BufferMs, err
-	}
+// 明示再試行と同じ上限を用い、再接続や別タブからも同じ次の受付に合流させる。
+const maxPlaybackAttempt = 31
 
-	return t.awaitChunk(ctx, key, input, promote, release, job, time.Now().Add(ttsPollInterval))
+// staleTerminal は旧実行の期限と終了時刻を両方確認する。現在の要求と同じ時限や不明な状態は進めない。
+func (job ttsJob) staleTerminal(deadline int64) bool {
+	now := time.Now().UnixMilli()
+	if job.FinishedMs <= 0 || job.FinishedMs > now || job.DeadlineMs <= 0 ||
+		job.DeadlineMs >= now || deadline <= now {
+		return false
+	}
+	return job.State == "failed" || job.State == "cancelled" || job.State == "expired"
+}
+
+// chunk は一件の有効な受付 ID を追跡し、完成したオーディオだけを取得する。
+func (t *ttsClient) chunk(
+	ctx context.Context, key string, input ttsJobRequest, part synthesisRequest, index int, release func(),
+) (opusSynthesis, int, error) {
+	// 再入場時にだけ古い終端を辿る。昇格・通信エラー・実行中の照会ではキーを変えない。
+	for attempt := part.attempt; ; attempt++ {
+		job, err := t.submit(ctx, key, input)
+		if err != nil {
+			return opusSynthesis{}, input.BufferMs, err
+		}
+		if !part.playback || attempt >= maxPlaybackAttempt || !job.staleTerminal(input.DeadlineMs) {
+			return t.awaitChunk(ctx, key, input, part.promote, release, job, time.Now().Add(ttsPollInterval))
+		}
+		key = fmt.Sprintf("%s:%d:%d", part.identity, attempt+1, index)
+	}
 }
 
 // awaitChunk は検証済みの受付 ID を追跡し、取消と引き上げを当該区間に限定する。

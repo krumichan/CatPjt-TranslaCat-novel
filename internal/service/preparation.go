@@ -23,6 +23,8 @@ const (
 	preparedModel      = "qwen3-tts-0.6b-base-int4"
 	preparedFormat     = "audio/ogg"
 	preparationTimeout = 90 * time.Second
+	// 新しい原文再生だけに GPU の起動待ちを確保し、管理用の期限は維持する。
+	playbackTimeout = 180 * time.Second
 
 	// Core の 40 秒制限に達する前に待機だけを区切る。再接続しても作業の期限は更新しない。
 	playbackWait = 18 * time.Second
@@ -343,7 +345,11 @@ func (p *preparation) obtain(ctx context.Context, auth http.Header, ep episode, 
 			p.mu.Unlock()
 			return preparedAudio{}, &failure{503, "NOVEL_AUDIO_PREPARATION_BUSY", true}
 		}
-		workCtx, cancel := context.WithTimeout(p.ctx, preparationTimeout)
+		limit := preparationTimeout
+		if in.actor > 0 && in.poll {
+			limit = playbackTimeout
+		}
+		workCtx, cancel := context.WithTimeout(p.ctx, limit)
 		work = &flight{
 			owner: in.actor, auth: auth.Clone(),
 			done: make(chan struct{}), cancel: cancel,
@@ -584,6 +590,7 @@ func speechInput(work *flight, item part, in preparationRequest) synthesisReques
 
 	return synthesisRequest{
 		identity: item.Identity, text: item.Text, voice: in.Voice,
+		playback: in.actor > 0 && in.poll,
 		bufferMs: in.BufferMs, attempt: in.Attempt, promote: work.promotion, providerReady: release,
 	}
 }
