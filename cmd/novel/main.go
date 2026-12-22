@@ -123,6 +123,11 @@ func openDatabase(dsn string) (*sql.DB, error) {
 	config.Timeout = 2 * time.Second
 	config.ReadTimeout = 3 * time.Second
 	config.WriteTimeout = 3 * time.Second
+	// OCI の専用証明書が指定された場合は接続前に信頼設定を確認する。
+	if err := configureOCITLS(config); err != nil {
+		return nil, err
+	}
+
 	connector, err := mysql.NewConnector(config)
 	if err != nil {
 		return nil, errors.New("NOVEL_DATABASE_DSN has an invalid connector configuration")
