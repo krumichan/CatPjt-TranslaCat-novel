@@ -121,30 +121,13 @@ func newNative(ctx context.Context, cfg *NativeConfig, encodedSecret string) (*n
 		return nil, fmt.Errorf("invalid Novel deletion service token")
 	}
 
-	// 保存に必要な DB と Java 互換のモデル設定を確認してから保管先を選ぶ。
-	translator, err := nativeProvider(cfg.TranslationURL, cfg.TranslationToken)
+	// 読み取りにも DB が必要だが、翻訳接続のない構成でも原文と保存済みの結果を提供する。
+	if cfg.DB == nil {
+		return nil, fmt.Errorf("native Novel needs DB")
+	}
+	translation, fingerprint, err := nativeTranslationProvider(cfg, encodedSecret)
 	if err != nil {
 		return nil, err
-	}
-	if cfg.DB == nil ||
-		!nativeModelName.MatchString(cfg.TranslationModel) ||
-		!sourceRevision.MatchString(cfg.TranslationFingerprint) {
-		return nil, fmt.Errorf("native Novel needs DB, model and Spring options fingerprint")
-	}
-	// 旧モードは Spring 互換キーを保持する。明示実行の結果は本文と目次の両方で別の版にする。
-	var translation translationProvider = translator
-	fingerprint := cfg.TranslationFingerprint
-	switch cfg.TranslationMode {
-	case "", "legacy":
-	case "execute":
-		if cfg.TranslationToken == cfg.SourceToken || cfg.TranslationToken == cfg.WAVToken ||
-			cfg.TranslationToken == cfg.RubyToken || cfg.TranslationToken == encodedSecret {
-			return nil, fmt.Errorf("Novel model execution requires a dedicated credential")
-		}
-		translation = explicitTranslator{translator}
-		fingerprint = hash(novelExecutionPolicy + "|" + fingerprint)
-	default:
-		return nil, fmt.Errorf("unsupported Novel translation mode")
 	}
 
 	objects := cfg.Objects
@@ -175,6 +158,45 @@ func newNative(ctx context.Context, cfg *NativeConfig, encodedSecret string) (*n
 		wavSlots: make(chan struct{}, 4), wavWait: make(chan struct{}, 24),
 		deletionToken: cfg.AccountDeletionToken,
 		authority:     authority, model: cfg.TranslationModel, fingerprint: fingerprint, slots: make(chan struct{}, 2)}, nil
+}
+
+// nativeTranslationProvider は接続とキャッシュの版を分離する。URL と資格を両方省略した場合だけ
+// 実行を無効にし、モデル名と設定の組が残っていれば同じ版の保存済み翻訳を照会できる。
+func nativeTranslationProvider(cfg *NativeConfig, encodedSecret string) (translationProvider, string, error) {
+	switch cfg.TranslationMode {
+	case "", "legacy", "execute":
+	default:
+		return nil, "", fmt.Errorf("unsupported Novel translation mode")
+	}
+
+	// 設定漏れを無効化と取り違えない。接続がある場合は従来のキャッシュ識別子を必須とする。
+	connected := cfg.TranslationURL != "" || cfg.TranslationToken != ""
+	fingerprint := cfg.TranslationFingerprint
+	if connected || cfg.TranslationModel != "" || fingerprint != "" {
+		if !nativeModelName.MatchString(cfg.TranslationModel) || !sourceRevision.MatchString(fingerprint) {
+			return nil, "", fmt.Errorf("native Novel needs model and Spring options fingerprint")
+		}
+		if cfg.TranslationMode == "execute" {
+			fingerprint = hash(novelExecutionPolicy + "|" + fingerprint)
+		}
+	}
+	if !connected {
+		return nil, fingerprint, nil
+	}
+
+	// 従来の中継と明示実行の認証を混用せず、無効な接続先から別経路へ切り替えない。
+	provider, err := nativeProvider(cfg.TranslationURL, cfg.TranslationToken)
+	if err != nil {
+		return nil, "", err
+	}
+	if cfg.TranslationMode != "execute" {
+		return provider, fingerprint, nil
+	}
+	if cfg.TranslationToken == cfg.SourceToken || cfg.TranslationToken == cfg.WAVToken ||
+		cfg.TranslationToken == cfg.RubyToken || cfg.TranslationToken == encodedSecret {
+		return nil, "", fmt.Errorf("Novel model execution requires a dedicated credential")
+	}
+	return explicitTranslator{provider}, fingerprint, nil
 }
 
 // sourceKey は Java が使う正規化した回の格納キーを返す。

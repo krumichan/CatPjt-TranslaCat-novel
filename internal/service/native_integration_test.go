@@ -301,6 +301,83 @@ func TestNativeNovelWithoutCore(t *testing.T) {
 	if sourceCalls.Load() != 4 || modelCalls.Load() != 3 || calls.Load() != 2 {
 		t.Fatal("restart missed persistent caches")
 	}
+	// 同じ DB を使い、AI・TTS・単語帳のないプロセスでも認可と保存済みの結果を維持する。
+	restart()
+	offline := []string{"NOVEL_NATIVE_TRANSLATION_TOKEN=", "NOVEL_SHARED_TTS_TOKEN=", "NOVEL_FFMPEG_PATH="}
+	origin, detach := launchNativeFixture(t, ctx, binary, dsn, store, source.URL, "", "", offline...)
+	defer detach()
+	assert(call("GET", address+"/reader", "", nil), 401, fixture.Errors["unauthenticated"])
+	assert(call("GET", address+"/reader", member, nil), 403, fixture.Errors["member"])
+	assert(call("GET", address+"/translations/"+koID, another, nil), 404, "JOB_NOT_FOUND")
+	assert(call("GET", address+"/glossary", auth, nil), 200, "")
+	assert(call("POST", originPath, auth, []string{sourceID}), 200, "")
+	assert(call("POST", address+"/audio", auth, data), 200, "")
+	cached := call("GET", address+"/reader", auth, nil)
+	assert(cached, 200, "")
+	if !strings.Contains(string(cached.body), "고양이가 울었다") || !strings.Contains(string(cached.body), "ねこ") {
+		t.Fatal("detached reader lost legacy cache or ruby")
+	}
+
+	// 翻訳の拒否で予約を残さず、原文カタログと取消は処理する。
+	pending := map[string]any{"revision": fixture.Source.Revision, "idempotencyKey": "offline-start"}
+	assert(call("POST", address+"/translations", auth, pending), 503, "NOVEL_DEPENDENCY_UNAVAILABLE")
+	assert(call("POST", address+"/translations/"+koID+"/repair", auth, pending), 503, "NOVEL_DEPENDENCY_UNAVAILABLE")
+	var reserved int
+	if err := conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM novel_go_idempotency WHERE request_key='offline-start'").Scan(&reserved); err != nil || reserved != 0 {
+		t.Fatalf("unexpected offline reservation: %d err=%v", reserved, err)
+	}
+	catalog := root + "/novels/catalog"
+	page := map[string]string{"kind": "RANKING", "period": "daily", "genreId": "1", "language": "ko", "idempotencyKey": "offline-page"}
+	assert(call("POST", catalog, auth, page), 503, "NOVEL_DEPENDENCY_UNAVAILABLE")
+	if sourceCalls.Load() != 4 {
+		t.Fatal("disabled translation contacted the source")
+	}
+	page["language"] = "ja"
+	raw := call("POST", catalog, auth, page)
+	assert(raw, 200, "")
+	snapshot := catalog + "/" + ownedSnapshotField(t, raw.body, "snapshotId")
+	retry := snapshot + "/items/" + fixture.Work + "/retry"
+	assert(call("POST", retry, another, map[string]string{"idempotencyKey": "retry"}), 404, "CATALOG_NOT_FOUND")
+	assert(call("POST", retry, auth, map[string]string{"idempotencyKey": "retry"}), 503, "NOVEL_DEPENDENCY_UNAVAILABLE")
+	assert(call("POST", snapshot+"/cancel", auth, nil), 200, "")
+	detach()
+
+	// 明示実行へ切り替えても旧版を参照せず、拒否された同じ要求キーで新しい結果を確定する。
+	executor := nativeFixtureExecute(t)
+	defer executor.Close()
+	mode := "NOVEL_NATIVE_TRANSLATION_MODE=execute"
+	origin, active := launchNativeFixture(t, ctx, binary, dsn, store, source.URL, executor.URL, "", mode)
+	defer active()
+	if x := call("GET", address+"/reader", auth, nil); x.status != 200 || strings.Contains(string(x.body), "고양이가 울었다") {
+		t.Fatal("legacy cache leaked into execute")
+	}
+	executed := call("POST", address+"/translations", auth, pending)
+	assert(executed, 200, "")
+	execID := nativeJobSnapshot(t, executed.body).ID
+	pollNative(t, ctx, func() nativeResponse { return call("GET", address+"/translations/"+execID, auth, nil) }, "SUCCEEDED")
+	active()
+
+	// 版を保持すると明示実行の結果を復元し、版も外すと原文と所有者の履歴だけを返す。
+	offline = append(offline, mode)
+	origin, retained := launchNativeFixture(t, ctx, binary, dsn, store, source.URL, "", "", offline...)
+	defer retained()
+	if x := call("GET", address+"/reader", auth, nil); x.status != 200 || !strings.Contains(string(x.body), "실행 결과") {
+		t.Fatal("detached reader lost execute cache")
+	}
+	retained()
+	offline = append(offline, "NOVEL_NATIVE_TRANSLATION_MODEL=", "NOVEL_NATIVE_TRANSLATION_FINGERPRINT=")
+	origin, plain := launchNativeFixture(t, ctx, binary, dsn, store, source.URL, "", "", offline...)
+	defer plain()
+	x := call("GET", address+"/reader", auth, nil)
+	assert(x, 200, "")
+	if !strings.Contains(string(x.body), fixture.Source.Revision) || strings.Contains(string(x.body), "실행 결과") ||
+		strings.Contains(string(x.body), "고양이가 울었다") || modelCalls.Load() != 3 || calls.Load() != 2 {
+		t.Fatal("source-only reader used a model or selected an unrelated translation")
+	}
+	assert(call("GET", address+"/translations/"+execID, auth, nil), 200, "")
+	assert(call("POST", address+"/translations", auth, pending), 503, "NOVEL_DEPENDENCY_UNAVAILABLE")
+	plain()
+
 	verifyTranslationBatches(t, ctx, conn, ep, fixture.Source)
 	t.Logf("source_mock_calls=%d translation_mock_calls=%d tts_mock_provider_calls=%d warm_additional_calls=0", sourceCalls.Load(), modelCalls.Load(), calls.Load())
 }
@@ -482,6 +559,11 @@ func nativeFixtureSource(t *testing.T, f nativeBaseline, calls *atomic.Int32) *h
 		case "/v1/novel-source/" + f.Platform + "/genres":
 			_, _ = w.Write(f.Genres)
 		case "/v1/novel-source/" + f.Platform + "/ranking/novels/daily/1":
+			// 日本語の一覧予約には公開形式ではなく原文 DTO を返す。
+			if r.URL.Query().Get("format") == "catalog-source-v1" {
+				_, _ = io.WriteString(w, `{"cards":[{"identifier":"`+f.Work+`","title":"合成作品","author":"作者","synopsis":"概要","sourcePosition":0,"rank":1}],"pageInfo":{"current":1},"sourceFetchMs":3}`)
+				return
+			}
 			_, _ = w.Write(f.Ranking)
 		case "/v1/novel-source/" + f.Platform + "/novels/" + f.Work:
 			_, _ = w.Write(f.WorkResult)
@@ -496,6 +578,73 @@ func nativeFixtureSource(t *testing.T, f nativeBaseline, calls *atomic.Int32) *h
 		default:
 			http.NotFound(w, r)
 		}
+	}))
+}
+
+// TestNativeTranslationConfiguration は無効化、部分設定、専用資格の混用を接続前に区別する。
+func TestNativeTranslationConfiguration(t *testing.T) {
+	for _, mode := range []string{"", "legacy", "execute"} {
+		cfg := NativeConfig{TranslationMode: mode, SourceToken: nativeFuenteToken}
+		if p, version, err := nativeTranslationProvider(&cfg, "jwt"); err != nil || p != nil || version != "" {
+			t.Fatalf("invalid disconnected configuration: %q", mode)
+		}
+
+		// キャッシュの片方だけを与えた場合と、接続情報が片方だけの場合はエラーにする。
+		cfg.TranslationModel = "fixture-model"
+		if _, _, err := nativeTranslationProvider(&cfg, "jwt"); err == nil {
+			t.Fatal("accepted partial cache identity")
+		}
+		cfg.TranslationFingerprint = hash("fixture")
+		cfg.TranslationURL = "http://127.0.0.1:1"
+		if _, _, err := nativeTranslationProvider(&cfg, "jwt"); err == nil {
+			t.Fatal("accepted missing token")
+		}
+		cfg.TranslationURL, cfg.TranslationToken = "", nativeModeloToken
+		if _, _, err := nativeTranslationProvider(&cfg, "jwt"); err == nil {
+			t.Fatal("accepted missing endpoint")
+		}
+
+		// 接続ありの設定は疎通に依存せず、明示実行だけは専用資格を必須とする。
+		cfg.TranslationURL = "http://127.0.0.1:1"
+		if p, _, err := nativeTranslationProvider(&cfg, "jwt"); err != nil || p == nil {
+			t.Fatalf("valid configuration rejected: %q", mode)
+		}
+		if mode == "execute" {
+			cfg.TranslationToken = cfg.SourceToken
+			if _, _, err := nativeTranslationProvider(&cfg, "jwt"); err == nil {
+				t.Fatal("shared execution credential")
+			}
+		}
+	}
+	if _, _, err := nativeTranslationProvider(&NativeConfig{TranslationMode: "unknown"}, "jwt"); err == nil {
+		t.Fatal("accepted unknown mode")
+	}
+}
+
+// nativeFixtureExecute は専用キーと明示実行の要求を検証し、旧翻訳と区別できる結果を返す。
+func nativeFixtureExecute(t *testing.T) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			Task     string              `json:"taskName"`
+			Messages []map[string]string `json:"messages"`
+		}
+		var output struct {
+			Items []modelItem `json:"items"`
+		}
+		if r.Method != "POST" || r.URL.Path != "/internal/v1/model/execute" || r.Header.Get("X-API-KEY") != nativeModeloToken ||
+			r.Header.Get("Authorization") != "" || json.NewDecoder(r.Body).Decode(&request) != nil ||
+			request.Task != novelExecutionPolicy || len(request.Messages) != 1 ||
+			json.Unmarshal([]byte(request.Messages[0]["content"]), &output) != nil || len(output.Items) != 2 {
+			http.Error(w, "invalid execute input", 400)
+			return
+		}
+
+		// 原文 ID を維持して返し、キャッシュが実行方針に対応することを確認できるようにする。
+		for i := range output.Items {
+			output.Items[i].Text = "실행 결과"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"output": output, "providerCalls": 1})
 	}))
 }
 

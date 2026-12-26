@@ -136,6 +136,10 @@ func (n *nativeNovel) translationKeys(ep episode, source nativeSource, target, g
 // latestJob は利用者・原文・対象言語・辞書版を含む翻訳キャッシュの該当行を返す。
 // 該当行がなければ nil と nil を返し、DB からの読み取りに失敗した場合は元のエラーを返す。
 func (n *nativeNovel) latestJob(ctx context.Context, ep episode, source nativeSource, target string, glossary Glossary, actor int64) (*nativeJob, error) {
+	// 接続と版を共に外した場合は別のモデルの結果を推測せず、原文だけを表示する。
+	if n.model == "" || n.fingerprint == "" {
+		return nil, nil
+	}
 	key, _ := n.translationKeys(ep, source, target, glossary.Version, actor)
 	return n.translations.Latest(ctx, key)
 }
@@ -164,6 +168,12 @@ func (n *nativeNovel) startTranslation(ctx context.Context, ep episode, actor in
 	if !routeID.MatchString(in.IdempotencyKey) || !sourceRevision.MatchString(in.Revision) {
 		return nil, &failure{400, "NOVEL_REQUEST_INVALID", false}
 	}
+
+	// 実行できない要求で原文取得や冪等キーの予約を行わない。再接続後に同じキーで開始できる。
+	if n.translator == nil {
+		return nil, &failure{503, "NOVEL_DEPENDENCY_UNAVAILABLE", true}
+	}
+
 	source, err := n.sourceFor(ctx, ep)
 	if err != nil {
 		return nil, err

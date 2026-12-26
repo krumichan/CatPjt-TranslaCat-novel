@@ -75,6 +75,12 @@ func (n *nativeNovel) startNovelCatalog(ctx context.Context, actor int64, platfo
 	if !errors.Is(err, catalog.ErrBindingMissing) {
 		return "", err
 	}
+
+	// 保存済みの要求と日本語の原文表示は接続不要。新しい翻訳は原文取得・予約より前に止める。
+	if selector.Language != "ja" && n.translator == nil {
+		return "", &failure{503, "NOVEL_DEPENDENCY_UNAVAILABLE", true}
+	}
+
 	// FE から原文は受け取らず、configured SourcePort に Spring SourcePage DTO を要求する。
 	query.Set("format", "catalog-source-v1")
 	raw, err := n.source.catalog(ctx, route, query)
@@ -195,6 +201,14 @@ func (n *nativeNovel) runNovelCatalog(work catalog.Work) {
 
 // changeNovelCatalog は取消または再試行を保存し、再試行が確定した場合にだけ作業を投入する。
 func (n *nativeNovel) changeNovelCatalog(ctx context.Context, actor int64, platform, id, item, request string) error {
+	// 取消は接続なしでも受け付ける。再試行では所有者を確認し、予約状態を変更せずに返す。
+	if item != "" && n.translator == nil {
+		if _, err := n.catalogs.ReadSnapshot(ctx, actor, platform, id); err != nil {
+			return novelCatalogFailure(err)
+		}
+		return &failure{503, "NOVEL_DEPENDENCY_UNAVAILABLE", true}
+	}
+
 	work, err := n.catalogs.Change(ctx, actor, platform, id, item, request)
 	if err != nil {
 		return novelCatalogFailure(err)
