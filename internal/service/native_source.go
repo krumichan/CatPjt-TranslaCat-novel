@@ -131,6 +131,22 @@ func newNative(ctx context.Context, cfg *NativeConfig, encodedSecret string) (*n
 		!sourceRevision.MatchString(cfg.TranslationFingerprint) {
 		return nil, fmt.Errorf("native Novel needs DB, model and Spring options fingerprint")
 	}
+	// 旧モードは Spring 互換キーを保持する。明示実行の結果は本文と目次の両方で別の版にする。
+	var translation translationProvider = translator
+	fingerprint := cfg.TranslationFingerprint
+	switch cfg.TranslationMode {
+	case "", "legacy":
+	case "execute":
+		if cfg.TranslationToken == cfg.SourceToken || cfg.TranslationToken == cfg.WAVToken ||
+			cfg.TranslationToken == cfg.RubyToken || cfg.TranslationToken == encodedSecret {
+			return nil, fmt.Errorf("Novel model execution requires a dedicated credential")
+		}
+		translation = explicitTranslator{translator}
+		fingerprint = hash(novelExecutionPolicy + "|" + fingerprint)
+	default:
+		return nil, fmt.Errorf("unsupported Novel translation mode")
+	}
+
 	objects := cfg.Objects
 	if objects == nil && cfg.S3 != nil {
 		objects, err = newNovelS3(*cfg.S3)
@@ -154,11 +170,11 @@ func newNative(ctx context.Context, cfg *NativeConfig, encodedSecret string) (*n
 	audio := mysqlnarration.Store{DB: cfg.DB}
 	return &nativeNovel{ctx: ctx, db: cfg.DB, accounts: mysqlaccount.Store{DB: cfg.DB},
 		catalogs: mysqlcatalog.Store{DB: cfg.DB}, audioStore: audio, privateAudio: audio,
-		source: source, translator: translator,
+		source: source, translator: translation,
 		translations: mysqltranslation.New(cfg.DB, requireNovelActor), objects: objects, wav: wav, ruby: ruby,
 		wavSlots: make(chan struct{}, 4), wavWait: make(chan struct{}, 24),
 		deletionToken: cfg.AccountDeletionToken,
-		authority:     authority, model: cfg.TranslationModel, fingerprint: cfg.TranslationFingerprint, slots: make(chan struct{}, 2)}, nil
+		authority:     authority, model: cfg.TranslationModel, fingerprint: fingerprint, slots: make(chan struct{}, 2)}, nil
 }
 
 // sourceKey は Java が使う正規化した回の格納キーを返す。
@@ -333,10 +349,23 @@ func (n *nativeNovel) catalogFor(ctx context.Context, route string, query url.Va
 	if err != nil {
 		return nil, err
 	}
-	_, err = n.db.ExecContext(ctx, `INSERT INTO novel_go_catalog(catalog_key,body_json,fetched_at) VALUES(?,?,?)
+
+	// 目次と原題の索引を同時に確定し、索引が失敗した場合は次回取得でやり直す。
+	tx, err := n.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	_, err = tx.ExecContext(ctx, `INSERT INTO novel_go_catalog(catalog_key,body_json,fetched_at) VALUES(?,?,?)
 		ON DUPLICATE KEY UPDATE body_json=IF(VALUES(fetched_at)>fetched_at,VALUES(body_json),body_json),
 		fetched_at=GREATEST(fetched_at,VALUES(fetched_at))`, key, []byte(data), requested)
-	return data, err
+	if err != nil {
+		return nil, err
+	}
+	if err = indexOriginTitles(ctx, tx, route, data, requested); err != nil {
+		return nil, err
+	}
+	return data, tx.Commit()
 }
 
 // translationTarget は省略時は ko を返す。明示値は空白・大小文字の正規化後に ko と en のみを受理し、空値を含む他の値は 400 として返す。

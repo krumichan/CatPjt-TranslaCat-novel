@@ -11,13 +11,20 @@ import (
 // recoveryStore は各保存の終了状態を検査するためのストア。
 type recoveryStore struct {
 	translation.Store
-	last nativeJob
+	last        nativeJob
+	written     int
+	checkpoints int
 }
 
 func (s *recoveryStore) Begin(context.Context, nativeJob) bool { return true }
 
 // FinishStep は保存された状態を後続の明示的な再試行に渡す。
 func (s *recoveryStore) FinishStep(_ context.Context, job nativeJob, state string) bool {
+	// 途中では各区間を一度だけ数える。終了時の統合書き込みは含めない。
+	if state == "RUNNING" {
+		s.written += len(job.Results) + len(job.Errors)
+		s.checkpoints++
+	}
 	s.last = job
 	s.last.State = state
 	return true
@@ -62,6 +69,10 @@ func TestFirstBatchGatewayFailure(t *testing.T) {
 	}
 
 	n.translateJob(episode{}, source, job, Glossary{}, "")
+	// 9 バッチの累積再保存を検出する。失敗した先頭 27 文も一回分に含む。
+	if store.checkpoints != 9 || store.written != 246 {
+		t.Fatalf("unexpected checkpoint volume: %d/%d", store.checkpoints, store.written)
+	}
 	if len(provider.calls) != 9 || len(store.last.Errors) != 27 || len(store.last.Results) != 219 || store.last.State != "FAILED" {
 		t.Fatal("failed batch was retried automatically or affected another batch")
 	}

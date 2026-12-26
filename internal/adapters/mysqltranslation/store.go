@@ -114,7 +114,7 @@ func (s *Store) SaveGlossary(ctx context.Context, work string, actor int64, targ
 // Latest は利用者・原文・対象言語・辞書版を含む翻訳キャッシュの該当行を返す。
 // 該当行がなければ nil と nil を返し、DB からの読み取りに失敗した場合は元のエラーを返す。
 func (s *Store) Latest(ctx context.Context, key string) (*translation.Job, error) {
-	job, err := scanJob(s.db.QueryRowContext(ctx, "SELECT "+jobColumns+" FROM novel_go_translation WHERE cache_key=?", key))
+	job, err := s.loadJob(ctx, "SELECT "+jobColumns+" FROM novel_go_translation WHERE cache_key=?", key)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -171,7 +171,7 @@ func (s *Store) Reserve(ctx context.Context, in translation.Reservation) (*trans
 		return nil, false, err
 	}
 	query := "SELECT " + jobColumns + " FROM novel_go_translation WHERE cache_key=? FOR UPDATE"
-	job, err := scanJob(tx.QueryRowContext(ctx, query, key))
+	job, err := readJob(ctx, tx, true, query, key)
 	if err != nil {
 		return nil, false, err
 	}
@@ -192,7 +192,7 @@ func (s *Store) Reserve(ctx context.Context, in translation.Reservation) (*trans
 		if err != nil {
 			return nil, false, err
 		}
-		job, err = scanJob(tx.QueryRowContext(ctx, query, key))
+		job, err = readJob(ctx, tx, true, query, key)
 		if err != nil {
 			return nil, false, err
 		}
@@ -218,27 +218,10 @@ func (s *Store) Begin(ctx context.Context, job translation.Job) bool {
 	return true
 }
 
-// FinishStep は取消・回の改版・後続 lease と競合した結果を書き込まない。
-func (s *Store) FinishStep(ctx context.Context, job translation.Job, state string) bool {
-	results, _ := json.Marshal(job.Results)
-	jobErrors, _ := json.Marshal(job.Errors)
-
-	// 版と書き込み番号の条件も更新に含め、取消や別の試行の確定と前後しても旧結果を公開しない。
-	res, err := s.db.ExecContext(ctx, `UPDATE novel_go_translation SET state=?,results_json=?,errors_json=?,
-		event_sequence=event_sequence+1 WHERE cache_key=? AND fence=? AND state='RUNNING'
-		AND EXISTS(SELECT 1 FROM novel_go_source_current WHERE source_key=? AND revision=?)`,
-		state, results, jobErrors, job.Key, job.Fence, job.SourceKey, job.Revision)
-	if err != nil {
-		return false
-	}
-	count, err := res.RowsAffected()
-	return err == nil && count == 1
-}
-
 // Owned は URL、仕事 ID、JWT の actor が全て一致した場合だけ結果を取得する。
 func (s *Store) Owned(ctx context.Context, sourceKey string, actor int64, id string) (*translation.Job, error) {
-	job, err := scanJob(s.db.QueryRowContext(ctx, "SELECT "+jobColumns+
-		" FROM novel_go_translation WHERE job_id=? AND source_key=? AND actor_id=?", id, sourceKey, actor))
+	job, err := s.loadJob(ctx, "SELECT "+jobColumns+
+		" FROM novel_go_translation WHERE job_id=? AND source_key=? AND actor_id=?", id, sourceKey, actor)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, translation.ErrJobMissing
 	}
@@ -253,7 +236,7 @@ func (s *Store) Owned(ctx context.Context, sourceKey string, actor int64, id str
 		if err != nil {
 			return nil, err
 		}
-		return scanJob(s.db.QueryRowContext(ctx, "SELECT "+jobColumns+" FROM novel_go_translation WHERE cache_key=?", job.Key))
+		return s.loadJob(ctx, "SELECT "+jobColumns+" FROM novel_go_translation WHERE cache_key=?", job.Key)
 	}
 	return job, nil
 }

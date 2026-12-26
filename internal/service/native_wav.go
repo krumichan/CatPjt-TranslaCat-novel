@@ -25,16 +25,14 @@ type novelWAVProfile struct {
 // wavProfile は指定の音声と再生言語に対応するモデルとキャッシュ用ポリシーを返す。
 // 準備済み Qwen は固定値を使い、他の音声は依存先の応答から確定する。未対応の組や不正な応答はエラーを返す。
 func (n *nativeNovel) wavProfile(ctx context.Context, voice, language string) (novelWAVProfile, error) {
-	if narration.SharedVoice(voice) {
+	family, code := narration.VoiceFamily(voice, language)
+	if code != "" {
+		return novelWAVProfile{}, &failure{400, code, false}
+	}
+	if family == "qwen" {
 		return novelWAVProfile{Voice: voice, Provider: "qwen", Model: preparedModel, policy: voice + "-v1"}, nil
 	}
-	fish := voice == "fish-audio-01" || voice == "fish-audio-02"
-	if voice != "marin" && voice != "cedar" && !fish {
-		return novelWAVProfile{}, &failure{400, "NOVEL_AUDIO_VOICE_INVALID", false}
-	}
-	if fish && language != "ja" {
-		return novelWAVProfile{}, &failure{400, "NOVEL_AUDIO_VOICE_LANGUAGE_INVALID", false}
-	}
+	fish := family == "fish"
 	if n.wav == nil {
 		return novelWAVProfile{}, &failure{503, "NOVEL_DEPENDENCY_UNAVAILABLE", true}
 	}
