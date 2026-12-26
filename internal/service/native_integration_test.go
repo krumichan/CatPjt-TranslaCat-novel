@@ -167,6 +167,25 @@ func TestNativeNovelWithoutCore(t *testing.T) {
 		!strings.Contains(string(reader.body), "900719925474099300102") {
 		t.Fatalf("reader source fixture: %s", reader.body)
 	}
+	// 同じ権限で一ページ分の原題と音声方針を取得し、新しい原文収集がないことを最後の件数で確認する。
+	originPath := "/internal/v1/novel/wordbook/origins"
+	sourceID := fixture.Platform + "/" + fixture.Work + "/" + fixture.Episode
+	assert(call("POST", originPath, member, []string{sourceID}), 403, fixture.Errors["member"])
+	assert(call("POST", originPath, auth, make([]string, 31)), 400, "NOVEL_REQUEST_INVALID")
+	origins := call("POST", originPath, auth, []string{sourceID, sourceID, "bad", "syosetu/n123aa/0"})
+	assert(origins, 200, "")
+	var titles map[string]originTitles
+	if json.Unmarshal(origins.body, &titles) != nil || len(titles) != 2 ||
+		titles[sourceID] != (originTitles{"猫の道", "猫と月"}) {
+		t.Fatalf("unexpected origins: %s", origins.body)
+	}
+	voices := call("GET", "/internal/v1/novel/voices", auth, nil)
+	assert(voices, 200, "")
+	if !strings.Contains(string(voices.body), `"fish-audio-01":"qwen-prepared-01"`) {
+		t.Fatalf("voice aliases: %s", voices.body)
+	}
+
+	// 以降の翻訳は従来の用語集とキャッシュの境界をそのまま使用する。
 	term := map[string]any{"expectedVersion": "empty-v1", "terms": map[string]string{"猫": "고양이"}}
 	glossary := call("POST", address+"/glossary", auth, term)
 	assert(glossary, 200, "")
@@ -282,6 +301,7 @@ func TestNativeNovelWithoutCore(t *testing.T) {
 	if sourceCalls.Load() != 4 || modelCalls.Load() != 3 || calls.Load() != 2 {
 		t.Fatal("restart missed persistent caches")
 	}
+	verifyTranslationBatches(t, ctx, conn, ep, fixture.Source)
 	t.Logf("source_mock_calls=%d translation_mock_calls=%d tts_mock_provider_calls=%d warm_additional_calls=0", sourceCalls.Load(), modelCalls.Load(), calls.Load())
 }
 
@@ -289,7 +309,9 @@ func TestNativeNovelWithoutCore(t *testing.T) {
 // 指定した移行ファイルが欠落するか文の実行に失敗した場合はそこでテストを終了する。
 func migrateNativeFixture(t *testing.T, ctx context.Context, db *sql.DB) {
 	t.Helper()
-	for _, name := range []string{os.Getenv("NOVEL_NATIVE_TEST_DDL"), filepath.Join(filepath.Dir(os.Getenv("NOVEL_NATIVE_TEST_DDL")), "002_novel_owned_features.sql")} {
+	first := os.Getenv("NOVEL_NATIVE_TEST_DDL")
+	for _, name := range []string{first, filepath.Join(filepath.Dir(first), "002_novel_owned_features.sql"),
+		filepath.Join(filepath.Dir(first), "003_novel_batches_origins.sql")} {
 		data, err := os.ReadFile(name)
 		if err != nil {
 			t.Fatal(err)

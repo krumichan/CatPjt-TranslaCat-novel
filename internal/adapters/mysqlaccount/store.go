@@ -69,7 +69,9 @@ func (s Store) PurgeRows(ctx context.Context, actor int64, operation string) (bo
 		`DELETE FROM novel_go_private_asset WHERE actor_id=?`,
 		`DELETE FROM novel_go_glossary WHERE actor_id=?`,
 		`DELETE FROM novel_go_idempotency WHERE actor_id=?`,
+		// 親を先に削除し、進行中の差分追加が終わってから同じ利用者の残件を消す。
 		`DELETE FROM novel_go_translation WHERE actor_id=?`,
+		`DELETE FROM novel_go_translation_batch WHERE actor_id=?`,
 	}
 	for _, statement := range statements {
 		if _, err = tx.ExecContext(ctx, statement, actor); err != nil {

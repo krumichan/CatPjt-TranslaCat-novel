@@ -65,7 +65,8 @@ type Store interface {
 	Reserve(ctx context.Context, in Reservation) (*Job, bool, error)
 	// Begin は現在の実行権が有効な待機仕事を実行中へ進める。
 	Begin(ctx context.Context, job Job) bool
-	// FinishStep は原文の版と実行権を照合して部分結果または最終結果を確定する。
+	// FinishStep は RUNNING では今のバッチだけ、最終状態では全体を受け取る。
+	// 原文の版と実行権を照合し、差分と進捗の両方を同じ取引で確定する。
 	FinishStep(ctx context.Context, job Job, state string) bool
 	// Owned は本人の仕事だけを読み、有効期限を過ぎた古い試行を確定する。
 	Owned(ctx context.Context, sourceKey string, actor int64, id string) (*Job, error)

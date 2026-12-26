@@ -321,7 +321,18 @@ func (n *nativeNovel) translateJob(ep episode, source nativeSource, job nativeJo
 		translated, err := n.translator.translate(ctx, nativeTranslationInput{source.Revision, ep.sourceKey(), job.Target, n.model,
 			readerPolicy(job.Target), glossary.Terms, batch})
 		recordTranslations(&job, batch, translated, err)
-		if !n.translations.FinishStep(ctx, job, "RUNNING") {
+
+		// 現行の部分成功・再試行判定を維持し、今回の ID だけを保存境界に渡す。
+		step := job
+		step.Results, step.Errors = make(map[string]string), make(map[string]string)
+		for _, item := range batch {
+			if text, ok := job.Results[item.ID]; ok {
+				step.Results[item.ID] = text
+			} else {
+				step.Errors[item.ID] = job.Errors[item.ID]
+			}
+		}
+		if !n.translations.FinishStep(ctx, step, "RUNNING") {
 			return
 		}
 	}

@@ -5,7 +5,8 @@ import "unicode/utf8"
 
 // SharedVoice は既存共有 Opus の二つのプロファイルだけを受け入れる。
 func SharedVoice(voice string) bool {
-	return voice == "qwen-prepared-01" || voice == "qwen-prepared-02"
+	family, _ := VoiceFamily(voice, "ja")
+	return family == "qwen"
 }
 
 // SpeechChunks は Java の 1200 UTF-8 バイト単位をコードポイント境界で再現する。

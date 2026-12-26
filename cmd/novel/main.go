@@ -57,7 +57,8 @@ func run(ctx context.Context) error {
 		if nativeMode {
 			config.Native = &service.NativeConfig{
 				DB: db, SourceURL: os.Getenv("NOVEL_NATIVE_SOURCE_URL"), SourceToken: os.Getenv("NOVEL_NATIVE_SOURCE_TOKEN"),
-				TranslationURL: os.Getenv("NOVEL_NATIVE_TRANSLATION_URL"), TranslationToken: os.Getenv("NOVEL_NATIVE_TRANSLATION_TOKEN"),
+				TranslationMode: os.Getenv("NOVEL_NATIVE_TRANSLATION_MODE"),
+				TranslationURL:  os.Getenv("NOVEL_NATIVE_TRANSLATION_URL"), TranslationToken: os.Getenv("NOVEL_NATIVE_TRANSLATION_TOKEN"),
 				TranslationModel: os.Getenv("NOVEL_NATIVE_TRANSLATION_MODEL"), TranslationFingerprint: os.Getenv("NOVEL_NATIVE_TRANSLATION_FINGERPRINT"),
 				ObjectDirectory: os.Getenv("NOVEL_NATIVE_OBJECT_DIR"),
 				SyosyetuHTML:    os.Getenv("NOVEL_NATIVE_SYOSYETU_HTML_ORIGIN"), KakuyomuHTML: os.Getenv("NOVEL_NATIVE_KAKUYOMU_HTML_ORIGIN"),

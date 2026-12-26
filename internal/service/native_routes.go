@@ -24,6 +24,13 @@ func (n *nativeNovel) registerNativeRoutes(routes *gin.Engine) {
 	for _, prefix := range []string{"/api/v1", "/internal/v1/novel"} {
 		public := prefix == "/api/v1"
 		group := routes.Group(prefix, n.nativeAuthority(public))
+		// 追加の参照経路もリーダーと同じ認証を要求する。履歴との結合は Core のみで行う。
+		if !public {
+			group.POST("/wordbook/origins", n.originsRoute)
+			group.GET("/voices", func(c *gin.Context) {
+				nativeRouteResult(c, false, narration.VoiceOptions(), nil)
+			})
+		}
 		group.GET("/:platform/genres", n.catalogRoute(public, "genre"))
 		group.GET("/:platform/novels/:novel", n.catalogRoute(public, "work"))
 		group.GET("/:platform/ranking/novels/:period/:genre", n.catalogRoute(public, "ranking"))
@@ -322,7 +329,7 @@ func (n *nativeNovel) audioRoute(c *gin.Context, ep episode, actor int64) (any, 
 		return nil, err
 	}
 	if in.Voice == "" {
-		in.Voice = "marin"
+		in.Voice = narration.DefaultVoice
 	}
 	if in.Index < 0 || in.Index > 4095 || in.BufferMs < 0 || in.BufferMs > 3_600_000 ||
 		(in.Attempt != nil && (*in.Attempt < 0 || *in.Attempt > 31)) ||
@@ -330,6 +337,11 @@ func (n *nativeNovel) audioRoute(c *gin.Context, ep episode, actor int64) (any, 
 		!in.validBatchHint() ||
 		(in.AfterSegment != "" && (!routeID.MatchString(in.AfterSegment) || !narration.SharedVoice(in.Voice))) {
 		return nil, &failure{400, "NOVEL_REQUEST_INVALID", false}
+	}
+
+	// 依存先を呼ぶ前に、公開した音声一覧と同じ言語条件で判定する。
+	if _, code := narration.VoiceFamily(in.Voice, in.Language); code != "" {
+		return nil, &failure{400, code, false}
 	}
 
 	// 共有対応の音声だけ先に検索する。未準備以外の障害を個人音声で覆い隠さない。

@@ -20,6 +20,7 @@ type NativeConfig struct {
 	DB                     *sql.DB
 	SourceURL              string
 	SourceToken            string
+	TranslationMode        string
 	TranslationURL         string
 	TranslationToken       string
 	TranslationModel       string
@@ -193,7 +194,12 @@ func (p *nativeHTTPProvider) call(ctx context.Context, method, path string, quer
 	if err != nil {
 		return err
 	}
-	request.Header.Set("Authorization", "Bearer "+p.token)
+	// 明示実行だけは AI の小説専用キーで認証する。従来の各サービスには Bearer を維持する。
+	if path == novelExecutionPath {
+		request.Header.Set("X-API-KEY", p.token)
+	} else {
+		request.Header.Set("Authorization", "Bearer "+p.token)
+	}
 	request.Header.Set("Accept", "application/json")
 	if input != nil {
 		request.Header.Set("Content-Type", "application/json")
@@ -206,7 +212,7 @@ func (p *nativeHTTPProvider) call(ctx context.Context, method, path string, quer
 	if result.StatusCode == http.StatusNotFound {
 		return &failure{404, "NOVEL_NOT_FOUND", false}
 	}
-	if result.StatusCode == http.StatusBadGateway && path == "/v1/novel-translation" {
+	if result.StatusCode == http.StatusBadGateway && (path == "/v1/novel-translation" || path == novelExecutionPath) {
 		return &failure{502, "TRANSLATION_UPSTREAM_FAILED", true}
 	}
 	if result.StatusCode != http.StatusOK {
