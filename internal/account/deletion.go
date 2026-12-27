@@ -31,7 +31,7 @@ type PrivateObjects interface {
 
 // Delete は退会を先に確定し、残件があれば同じ操作 ID で再開できる状態を返す。
 func Delete(ctx context.Context, store DeletionStore, objects PrivateObjects, actor int64, operation string) (bool, error) {
-	// DB の退会フェンスを確定してから音声を削除する。完了済みの操作は再処理しない。
+	// DB の退会フェンスを確定してから音声を削除する。再点検後も完了済みなら外部削除を行わない。
 	completed, err := store.PurgeRows(ctx, actor, operation)
 	if err != nil || completed {
 		return completed, err

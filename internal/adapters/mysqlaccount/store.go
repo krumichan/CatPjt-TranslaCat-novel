@@ -58,9 +58,29 @@ func (s Store) PurgeRows(ctx context.Context, actor int64, operation string) (bo
 	if err != nil {
 		return false, err
 	}
-	if completed {
-		return true, tx.Commit()
+
+	// 復元時には完了印だけが残り、個人行と WAV の削除台帳が以前の状態に戻る場合がある。
+	// 同じ操作だけを再点検し、所有者と一致する台帳のない資産を消して証拠を失わない。
+	var untracked bool
+	err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM novel_go_private_asset a
+		WHERE a.actor_id=? AND a.object_key<>'' AND NOT EXISTS (
+			SELECT 1 FROM novel_go_private_write w WHERE w.actor_id=a.actor_id
+			AND w.object_key=a.object_key AND CAST(w.object_key AS BINARY)=CAST(a.object_key AS BINARY)))`, actor).Scan(&untracked)
+	if err != nil {
+		return false, err
 	}
+	if untracked {
+		// 初回でも書き込み禁止を確定する。確認不能なキーを推測して外部削除しない。
+		if _, err = tx.ExecContext(ctx, "UPDATE novel_go_deleted_actor SET completed=FALSE WHERE actor_id=?", actor); err != nil {
+			return false, err
+		}
+		if err = tx.Commit(); err != nil {
+			return false, err
+		}
+		return false, account.ErrObjectUnavailable
+	}
+
+	// 復元した個人行も初回と同じ順で消す。共有原文、共有音声、他の利用者は対象外。
 	statements := []string{
 		`DELETE FROM novel_go_catalog_item WHERE snapshot_id IN (SELECT snapshot_id FROM novel_go_catalog_snapshot WHERE actor_id=?)`,
 		`DELETE FROM novel_go_catalog_snapshot WHERE actor_id=?`,
@@ -78,7 +98,18 @@ func (s Store) PurgeRows(ctx context.Context, actor int64, operation string) (bo
 			return false, err
 		}
 	}
-	return false, tx.Commit()
+
+	// 台帳が復元された場合は同じ取引で完了印を戻す。削除猶予と外部削除の再試行は従来通り。
+	if completed {
+		if _, err = tx.ExecContext(ctx, `UPDATE novel_go_deleted_actor SET completed=FALSE
+			WHERE actor_id=? AND EXISTS (SELECT 1 FROM novel_go_private_write WHERE actor_id=?)`, actor, actor); err != nil {
+			return false, err
+		}
+		if err = tx.QueryRowContext(ctx, "SELECT completed FROM novel_go_deleted_actor WHERE actor_id=?", actor).Scan(&completed); err != nil {
+			return false, err
+		}
+	}
+	return completed, tx.Commit()
 }
 
 // DeletableObjects は書き込み猶予が経過した利用者のキーを既存の順序で最大 20 件返す。

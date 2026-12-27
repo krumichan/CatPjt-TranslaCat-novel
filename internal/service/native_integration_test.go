@@ -170,6 +170,10 @@ func TestNativeNovelWithoutCore(t *testing.T) {
 	// 同じ権限で一ページ分の原題と音声方針を取得し、新しい原文収集がないことを最後の件数で確認する。
 	originPath := "/internal/v1/novel/wordbook/origins"
 	sourceID := fixture.Platform + "/" + fixture.Work + "/" + fixture.Episode
+	// Core と同じ鍵を使い、移行した公開列を既存の権限付き HTTP から検証する。
+	verifyOriginImport(t, ctx, binary, dsn, conn, func(source string) nativeResponse {
+		return call("POST", originPath, auth, []string{source})
+	})
 	assert(call("POST", originPath, member, []string{sourceID}), 403, fixture.Errors["member"])
 	assert(call("POST", originPath, auth, make([]string, 31)), 400, "NOVEL_REQUEST_INVALID")
 	origins := call("POST", originPath, auth, []string{sourceID, sourceID, "bad", "syosetu/n123aa/0"})

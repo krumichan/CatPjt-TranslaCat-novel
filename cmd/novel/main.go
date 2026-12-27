@@ -45,6 +45,23 @@ func run(ctx context.Context) error {
 	// 独立モードでは DB を必須とする。依存先が足りない状態で HTTP を公開しない。
 	nativeMode := os.Getenv("NOVEL_NATIVE_ENABLED") == "true"
 	dsn := os.Getenv("NOVEL_DATABASE_DSN")
+	// 承認済みの原題投影専用。通常起動時にデータを移さず、処理後は HTTP を開かず終了する。
+	if len(os.Args) == 2 && os.Args[1] == "import-origin-titles" {
+		if !nativeMode || dsn == "" {
+			return errors.New("title import requires native Novel")
+		}
+		db, err := openDatabase(dsn)
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+
+		// 入力値と DB エラーの内容は運用ログへ出さない。
+		if err := service.ImportOriginTitles(ctx, db, os.Stdin); err != nil {
+			return errors.New("title import unconfirmed: verify input and database before retry")
+		}
+		return nil
+	}
 	if nativeMode && dsn == "" {
 		return errors.New("NOVEL_NATIVE_ENABLED requires NOVEL_DATABASE_DSN")
 	}

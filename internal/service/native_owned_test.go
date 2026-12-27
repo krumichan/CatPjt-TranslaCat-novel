@@ -286,6 +286,11 @@ func TestNovelOwnedFeaturesWithoutCore(t *testing.T) {
 	keys = append(keys, pendingKey)
 	call("PUT", deletePath, "Bearer "+ownedTestDeleteToken, nil, 200, "")
 	call("PUT", deletePath, "Bearer "+ownedTestDeleteToken, nil, 200, "")
+
+	// 復元した個人行と保留中の WAV を同じ Core 操作で再処理する。
+	verifyRestoredAccount(t, ctx, db, store, wav, func(suffix string, status int, code string) nativeResponse {
+		return call("PUT", deletePath+suffix, "Bearer "+ownedTestDeleteToken, nil, status, code)
+	})
 	call("GET", reader+"/reader", auth, nil, 403, "ACCOUNT_UNAVAILABLE")
 	call("GET", catalog+"/"+ownedSnapshotField(t, shared.body, "snapshotId"), other, nil, 200, "")
 	for _, key := range keys {
